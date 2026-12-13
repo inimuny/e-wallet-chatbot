@@ -1,23 +1,37 @@
-import os
-import time
-import json
-import uuid
-import hashlib
 import asyncio
+import contextlib
+import hashlib
+import json
 import logging
+import os
 import re
-from typing import Dict, Any, List, Optional, Tuple
-import pandas as pd
-import openpyxl
+import time
+import uuid
+import zipfile
+from typing import Any
 
-from qdrant_client import models, QdrantClient
+import openpyxl
+import pandas as pd
 from langchain_core.documents import Document
-from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
+from langchain_core.exceptions import LangChainException
+from langchain_text_splitters import (
+    MarkdownHeaderTextSplitter,
+    RecursiveCharacterTextSplitter,
+)
+from openpyxl.utils.exceptions import InvalidFileException
+from qdrant_client import QdrantClient, models
+from qdrant_client.http.exceptions import ApiException, ResponseHandlingException
 
 from backend.core.config import (
-    DOCS_DIR, KNOWLEDGE_DIR, FAQ_DIR, TELECOM_DIR, NAVIGATION_DIR, STATE_FILE,
-    COLLECTION_NAME, CATEGORIES, NAVIGATION_MAP_FILE, APP_GUIDE_FILE, FAQ_EXCEL_FILE,
-    TELECOM_EXCEL_FILE, TELECOM_PACKAGES_FILE
+    APP_GUIDE_FILE,
+    CATEGORIES,
+    COLLECTION_NAME,
+    DOCS_DIR,
+    FAQ_EXCEL_FILE,
+    NAVIGATION_MAP_FILE,
+    STATE_FILE,
+    TELECOM_EXCEL_FILE,
+    TELECOM_PACKAGES_FILE,
 )
 from backend.core.state import app_state
 
@@ -25,6 +39,22 @@ logger = logging.getLogger(__name__)
 
 # Lock đồng bộ hóa các thao tác index tránh xung đột tài nguyên
 indexing_lock = asyncio.Lock()
+
+_EXCEL_ERRORS = (
+    OSError,
+    ValueError,
+    TypeError,
+    KeyError,
+    zipfile.BadZipFile,
+    InvalidFileException,
+)
+_QDRANT_DELETE_ERRORS = (
+    ApiException,
+    ResponseHandlingException,
+    ValueError,
+    RuntimeError,
+    OSError,
+)
 
 
 def get_file_hash(filepath: str) -> str:
@@ -36,18 +66,19 @@ def get_file_hash(filepath: str) -> str:
     return hasher.hexdigest()
 
 
-def load_state() -> dict:
+def load_state() -> dict[str, Any]:
     """Đọc file state lưu thông tin hash và id các chunk đã index."""
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
-                return json.loads(f.read())
-        except Exception as e:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError) as e:
             logger.error("[DocManager] Lỗi đọc state: %s", e)
     return {}
 
 
-def save_state(state: dict):
+def save_state(state: dict[str, Any]):
     """Lưu state vào file."""
     content = json.dumps(state, ensure_ascii=False, indent=2)
     with open(STATE_FILE, "w", encoding="utf-8") as f:
@@ -55,8 +86,7 @@ def save_state(state: dict):
 
 
 def convert_telecom_excel_to_json(
-    excel_path: str = TELECOM_EXCEL_FILE,
-    json_path: str = TELECOM_PACKAGES_FILE
+    excel_path: str = TELECOM_EXCEL_FILE, json_path: str = TELECOM_PACKAGES_FILE
 ) -> int:
     """Chuyển đổi dữ liệu gói cước từ Excel sang JSON (goi_cuoc.xlsx -> goi_cuoc.json)."""
     if not os.path.exists(excel_path):
@@ -64,10 +94,10 @@ def convert_telecom_excel_to_json(
 
     df = pd.read_excel(excel_path).fillna("")
     json_data = []
-    for index, row in df.iterrows():
-        metadata = {}
-        for col in df.columns:
-            val = row[col]
+    for row_num, record in enumerate(df.to_dict(orient="records"), start=1):
+        metadata: dict[str, int | str] = {}
+        for raw_col, val in record.items():
+            col = str(raw_col)
             if col == "gia_vnd" and val != "":
                 try:
                     metadata[col] = int(float(val))
@@ -78,10 +108,7 @@ def convert_telecom_excel_to_json(
             else:
                 metadata[col] = str(val) if val != "" else ""
 
-        json_data.append({
-            "id": f"pkg_{index + 1:03d}",
-            "metadata": metadata
-        })
+        json_data.append({"id": f"pkg_{row_num:03d}", "metadata": metadata})
 
     os.makedirs(os.path.dirname(os.path.abspath(json_path)), exist_ok=True)
     with open(json_path, "w", encoding="utf-8") as f:
@@ -93,16 +120,22 @@ def refresh_domain_caches(rel_path: str = ""):
     """Đồng bộ lại cache gói cước và sơ đồ điều hướng khi file tương ứng thay đổi."""
     lower = rel_path.lower()
     if not lower or "goi_cuoc" in lower:
-        if (not lower or lower.endswith((".xlsx", ".xls"))) and os.path.exists(TELECOM_EXCEL_FILE):
+        if (not lower or lower.endswith((".xlsx", ".xls"))) and os.path.exists(
+            TELECOM_EXCEL_FILE
+        ):
             try:
                 convert_telecom_excel_to_json(TELECOM_EXCEL_FILE, TELECOM_PACKAGES_FILE)
-            except Exception as e:
-                logger.warning("[DocManager] Lỗi đồng bộ Excel sang JSON cho gói cước: %s", e)
+            except _EXCEL_ERRORS as e:
+                logger.warning(
+                    "[DocManager] Lỗi đồng bộ Excel sang JSON cho gói cước: %s", e
+                )
         from backend.tools.telecom_packages import load_package_data
+
         app_state.telecom_packages = load_package_data()
 
     if not lower or "navigation_map" in lower:
         from backend.tools.app_navigation import load_navigation_map
+
         app_state.nav_map = load_navigation_map()
 
 
@@ -124,7 +157,10 @@ def determine_category(relative_path: str) -> str:
         return "telecom"
     if fname in (os.path.basename(FAQ_EXCEL_FILE), "faq.xlsx"):
         return "faq"
-    if fname in (os.path.basename(NAVIGATION_MAP_FILE), os.path.basename(APP_GUIDE_FILE)):
+    if fname in (
+        os.path.basename(NAVIGATION_MAP_FILE),
+        os.path.basename(APP_GUIDE_FILE),
+    ):
         return "navigation"
     return "knowledge"
 
@@ -153,7 +189,9 @@ def is_indexable_doc(relative_path: str) -> bool:
     return norm.endswith(".md")
 
 
-def find_qa_columns(df: pd.DataFrame, allow_fallback: bool = True) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+def find_qa_columns(
+    df: pd.DataFrame, allow_fallback: bool = True
+) -> tuple[str | None, str | None, str | None]:
     """
     Tự động nhận diện cột Câu hỏi, Câu trả lời và Từ khóa trong file Excel.
     Hỗ trợ cả tiếng Việt có dấu, không dấu và tiếng Anh.
@@ -162,11 +200,34 @@ def find_qa_columns(df: pd.DataFrame, allow_fallback: bool = True) -> Tuple[Opti
     q_col, a_col, kw_col = None, None, None
     for c in cols:
         c_clean = str(c).lower().strip().replace("_", " ").replace("-", " ")
-        if (c_clean == "q" or any(term in c_clean for term in ["question", "câu hỏi", "cau hoi", "hỏi", "hoi"])) and not q_col:
+        if (
+            c_clean == "q"
+            or any(
+                term in c_clean
+                for term in ["question", "câu hỏi", "cau hoi", "hỏi", "hoi"]
+            )
+        ) and not q_col:
             q_col = c
-        elif (c_clean == "a" or any(term in c_clean for term in ["answer", "câu trả lời", "cau tra loi", "trả lời", "tra loi", "đáp", "dap"])) and not a_col:
+        elif (
+            c_clean == "a"
+            or any(
+                term in c_clean
+                for term in [
+                    "answer",
+                    "câu trả lời",
+                    "cau tra loi",
+                    "trả lời",
+                    "tra loi",
+                    "đáp",
+                    "dap",
+                ]
+            )
+        ) and not a_col:
             a_col = c
-        elif any(term in c_clean for term in ["keyword", "từ khóa", "tu khoa", "tags"]) and not kw_col:
+        elif (
+            any(term in c_clean for term in ["keyword", "từ khóa", "tu khoa", "tags"])
+            and not kw_col
+        ):
             kw_col = c
 
     # Dự phòng: Nếu có từ 2 cột trở lên và cho phép fallback, lấy cột đầu là Câu hỏi, cột hai là Câu trả lời
@@ -184,7 +245,9 @@ def init_splitters():
         ("##", "H2"),
         ("###", "H3"),
     ]
-    markdown_splitter = MarkdownHeaderTextSplitter(headers_to_split_on=headers_to_split_on, strip_headers=False)
+    markdown_splitter = MarkdownHeaderTextSplitter(
+        headers_to_split_on=headers_to_split_on, strip_headers=False
+    )
     parent_splitter = RecursiveCharacterTextSplitter(chunk_size=3000, chunk_overlap=200)
     child_splitter = RecursiveCharacterTextSplitter(chunk_size=300, chunk_overlap=30)
     return markdown_splitter, parent_splitter, child_splitter
@@ -201,25 +264,40 @@ def split_markdown_documents_with_tables(docs, max_rows=10):
             line = lines[i].strip()
             if line.startswith("|") and line.endswith("|") and i + 1 < len(lines):
                 next_line = lines[i + 1].strip()
-                if next_line.startswith("|") and next_line.endswith("|") and re.match(r'^\|[\s\-\|:]+\|$', next_line):
+                if (
+                    next_line.startswith("|")
+                    and next_line.endswith("|")
+                    and re.match(r"^\|[\s\-\|:]+\|$", next_line)
+                ):
                     if current_text:
                         text = "\n".join(current_text).strip()
                         if text:
-                            new_docs.append(Document(page_content=text, metadata=doc.metadata))
+                            new_docs.append(
+                                Document(page_content=text, metadata=doc.metadata)
+                            )
                         current_text = []
 
                     header = lines[i]
                     separator = lines[i + 1]
                     i += 2
                     rows = []
-                    while i < len(lines) and lines[i].strip().startswith("|") and lines[i].strip().endswith("|"):
+                    while (
+                        i < len(lines)
+                        and lines[i].strip().startswith("|")
+                        and lines[i].strip().endswith("|")
+                    ):
                         rows.append(lines[i])
                         i += 1
 
                     for j in range(0, len(rows), max_rows):
-                        chunk_rows = rows[j:j + max_rows]
+                        chunk_rows = rows[j : j + max_rows]
                         table_chunk = [header, separator] + chunk_rows
-                        new_docs.append(Document(page_content="\n".join(table_chunk), metadata=doc.metadata))
+                        new_docs.append(
+                            Document(
+                                page_content="\n".join(table_chunk),
+                                metadata=doc.metadata,
+                            )
+                        )
                     continue
             current_text.append(lines[i])
             i += 1
@@ -240,8 +318,8 @@ def index_single_markdown_file(
     sparse_model,
     markdown_splitter,
     parent_splitter,
-    child_splitter
-) -> Tuple[List[str], List[str]]:
+    child_splitter,
+) -> tuple[list[str], list[str]]:
     """Xử lý và index một file Markdown."""
     filename = os.path.basename(filepath)
     with open(filepath, "r", encoding="utf-8") as f:
@@ -267,16 +345,19 @@ def index_single_markdown_file(
             if h in doc.metadata:
                 headers.append(doc.metadata[h])
         heading_context = " > ".join(headers)
-        raw_text = f"[{heading_context}]\n\n{doc.page_content}" if heading_context else doc.page_content
+        raw_text = (
+            f"[{heading_context}]\n\n{doc.page_content}"
+            if heading_context
+            else doc.page_content
+        )
         meta = {"file_path": stored_path_key, "filename": filename}
-        screen_m = re.search(r'required_screen_id`?\)?:\s*`?([A-Z0-9_]+)`?', doc.page_content)
+        screen_m = re.search(
+            r"required_screen_id`?\)?:\s*`?([A-Z0-9_]+)`?", doc.page_content
+        )
         if screen_m:
             meta["required_screen_id"] = screen_m.group(1)
 
-        parent_docs.append(Document(
-            page_content=raw_text,
-            metadata=meta
-        ))
+        parent_docs.append(Document(page_content=raw_text, metadata=meta))
 
     doc_ids = [str(uuid.uuid4()) for _ in parent_docs]
 
@@ -298,35 +379,44 @@ def index_single_markdown_file(
     dense_vectors = []
     batch_size = 32
     for b_idx in range(0, len(all_texts), batch_size):
-        batch = all_texts[b_idx:b_idx + batch_size]
+        batch = all_texts[b_idx : b_idx + batch_size]
         for attempt in range(3):
             try:
                 vectors = dense_model.embed_documents(batch)
                 dense_vectors.extend(vectors)
                 break
-            except Exception as e:
+            except Exception:
                 if attempt == 2:
-                    raise e
-                time.sleep(2 ** attempt)
+                    raise
+                time.sleep(2**attempt)
 
     # Sparse embedding
     sparse_results = list(sparse_model.embed(all_texts))
 
     points = []
     point_ids = []
-    for (pid, text), dense_vec, sparse_res in zip(child_items, dense_vectors, sparse_results):
+    for (pid, text), dense_vec, sparse_res in zip(
+        child_items, dense_vectors, sparse_results
+    ):
         child_id = str(uuid.uuid4())
         points.append(
             models.PointStruct(
                 id=child_id,
-                payload={"page_content": text, "metadata": {"doc_id": pid, "file_path": stored_path_key, "filename": filename}},
+                payload={
+                    "page_content": text,
+                    "metadata": {
+                        "doc_id": pid,
+                        "file_path": stored_path_key,
+                        "filename": filename,
+                    },
+                },
                 vector={
                     "dense": dense_vec,
                     "sparse": models.SparseVector(
                         indices=sparse_res.indices.tolist(),
-                        values=sparse_res.values.tolist()
-                    )
-                }
+                        values=sparse_res.values.tolist(),
+                    ),
+                },
             )
         )
         point_ids.append(child_id)
@@ -345,8 +435,8 @@ def index_single_excel_file(
     client: QdrantClient,
     store,
     dense_model,
-    sparse_model
-) -> Tuple[List[str], List[str]]:
+    sparse_model,
+) -> tuple[list[str], list[str]]:
     """
     Xử lý và index một file Excel Q&A:
     - Row-level chunking: Mỗi dòng (1 cặp Q&A) là 1 chunk độc lập.
@@ -358,13 +448,15 @@ def index_single_excel_file(
 
     q_col, a_col, kw_col = find_qa_columns(df)
     if not q_col or not a_col:
-        logger.warning("[DocManager] File %s không tìm thấy các cột Q&A hợp lệ. Bỏ qua.", filepath)
+        logger.warning(
+            "[DocManager] File %s không tìm thấy các cột Q&A hợp lệ. Bỏ qua.", filepath
+        )
         return [], []
 
     parent_docs = []
     child_items = []
 
-    for idx, row in df.iterrows():
+    for row_num, (_, row) in enumerate(df.iterrows(), start=1):
         q_text = str(row[q_col]).strip()
         a_text = str(row[a_col]).strip()
         kw_text = str(row[kw_col]).strip() if kw_col else ""
@@ -376,21 +468,21 @@ def index_single_excel_file(
         embed_text = f"{q_text} ({kw_text})" if kw_text else q_text
 
         # Nội dung parent chunk chứa nguyên văn câu trả lời cho ngữ cảnh của LLM
-        raw_text = f"[Hỏi & Đáp - {filename} - Dòng {idx + 1}]\nCâu hỏi: {q_text}\nCâu trả lời: {a_text}"
+        raw_text = f"[Hỏi & Đáp - {filename} - Dòng {row_num}]\nCâu hỏi: {q_text}\nCâu trả lời: {a_text}"
 
         parent_doc = Document(
             page_content=raw_text,
             metadata={
                 "file_path": stored_path_key,
                 "filename": filename,
-                "row_idx": int(idx + 1),
+                "row_idx": row_num,
                 "question": q_text,
                 "answer": a_text,
-                "type": "qa_excel"
-            }
+                "type": "qa_excel",
+            },
         )
         parent_docs.append(parent_doc)
-        child_items.append((parent_id, embed_text, q_text, a_text, int(idx + 1)))
+        child_items.append((parent_id, embed_text, q_text, a_text, row_num))
 
     if not child_items:
         return [], []
@@ -401,16 +493,16 @@ def index_single_excel_file(
     dense_vectors = []
     batch_size = 32
     for b_idx in range(0, len(all_texts), batch_size):
-        batch = all_texts[b_idx:b_idx + batch_size]
+        batch = all_texts[b_idx : b_idx + batch_size]
         for attempt in range(3):
             try:
                 vectors = dense_model.embed_documents(batch)
                 dense_vectors.extend(vectors)
                 break
-            except Exception as e:
+            except Exception:
                 if attempt == 2:
-                    raise e
-                time.sleep(2 ** attempt)
+                    raise
+                time.sleep(2**attempt)
 
     # Sparse embedding (Chỉ nhúng cột câu hỏi)
     sparse_results = list(sparse_model.embed(all_texts))
@@ -419,7 +511,9 @@ def index_single_excel_file(
     point_ids = []
     doc_ids = [item[0] for item in child_items]
 
-    for (pid, embed_text, q_text, a_text, row_idx), dense_vec, sparse_res in zip(child_items, dense_vectors, sparse_results):
+    for (pid, embed_text, q_text, a_text, row_idx), dense_vec, sparse_res in zip(
+        child_items, dense_vectors, sparse_results
+    ):
         child_id = str(uuid.uuid4())
         points.append(
             models.PointStruct(
@@ -433,16 +527,16 @@ def index_single_excel_file(
                         "row_idx": row_idx,
                         "question": q_text,
                         "answer": a_text,
-                        "type": "qa_excel"
-                    }
+                        "type": "qa_excel",
+                    },
                 },
                 vector={
                     "dense": dense_vec,
                     "sparse": models.SparseVector(
                         indices=sparse_res.indices.tolist(),
-                        values=sparse_res.values.tolist()
-                    )
-                }
+                        values=sparse_res.values.tolist(),
+                    ),
+                },
             )
         )
         point_ids.append(child_id)
@@ -455,7 +549,9 @@ def index_single_excel_file(
     return doc_ids, point_ids
 
 
-def delete_file_from_index(rel_path: str, file_info: dict, client: QdrantClient, store):
+def delete_file_from_index(
+    rel_path: str, file_info: dict[str, Any], client: QdrantClient, store
+):
     """Xóa dữ liệu một file khỏi database và store."""
     doc_ids = file_info.get("doc_ids", [])
     point_ids = file_info.get("point_ids", [])
@@ -463,16 +559,16 @@ def delete_file_from_index(rel_path: str, file_info: dict, client: QdrantClient,
     if doc_ids and store:
         try:
             store.mdelete(doc_ids)
-        except Exception as e:
+        except (LangChainException, OSError) as e:
             logger.warning("[DocManager] Lỗi xóa parent docs %s: %s", rel_path, e)
 
     if point_ids and client:
         try:
             client.delete(
                 collection_name=COLLECTION_NAME,
-                points_selector=models.PointIdsList(points=point_ids)
+                points_selector=models.PointIdsList(points=point_ids),
             )
-        except Exception as e:
+        except _QDRANT_DELETE_ERRORS as e:
             logger.warning("[DocManager] Lỗi xóa points theo ID %s: %s", rel_path, e)
 
     if client:
@@ -484,14 +580,16 @@ def delete_file_from_index(rel_path: str, file_info: dict, client: QdrantClient,
                         must=[
                             models.FieldCondition(
                                 key="metadata.file_path",
-                                match=models.MatchValue(value=rel_path)
+                                match=models.MatchValue(value=rel_path),
                             )
                         ]
                     )
-                )
+                ),
             )
-        except Exception:
-            pass
+        except _QDRANT_DELETE_ERRORS as e:
+            logger.debug(
+                "[DocManager] Bỏ qua xóa points theo filter cho %s: %s", rel_path, e
+            )
 
 
 class DocumentManager:
@@ -506,7 +604,7 @@ class DocumentManager:
         else:
             return f"{size_bytes / (1024 * 1024):.1f} MB"
 
-    def scan_all_files(self) -> List[Dict[str, Any]]:
+    def scan_all_files(self) -> list[dict[str, Any]]:
         """Quét toàn bộ file trong docs/ bao gồm các thư mục con."""
         results = []
         if not os.path.exists(DOCS_DIR):
@@ -518,33 +616,43 @@ class DocumentManager:
                     continue
                 fpath = os.path.join(root, fname)
                 rel_path = os.path.relpath(fpath, DOCS_DIR).replace("\\", "/")
-                results.append({
-                    "full_path": fpath,
-                    "relative_path": rel_path,
-                    "filename": fname,
-                    "category": determine_category(rel_path)
-                })
+                results.append(
+                    {
+                        "full_path": fpath,
+                        "relative_path": rel_path,
+                        "filename": fname,
+                        "category": determine_category(rel_path),
+                    }
+                )
         return results
 
-    def resolve_file_path(self, identifier: str) -> Optional[str]:
+    def resolve_file_path(self, identifier: str) -> str | None:
         """Tìm đường dẫn tuyệt đối của file theo relative_path hoặc filename với cơ chế chống Path Traversal."""
         cleaned = identifier.replace("\\", "/").strip("/")
         abs_docs = os.path.abspath(DOCS_DIR)
 
         # 1. Thử trực tiếp dưới DOCS_DIR
         direct = os.path.abspath(os.path.join(DOCS_DIR, cleaned))
-        if os.path.commonpath([abs_docs, direct]) == abs_docs and os.path.exists(direct) and os.path.isfile(direct):
+        if (
+            os.path.commonpath([abs_docs, direct]) == abs_docs
+            and os.path.exists(direct)
+            and os.path.isfile(direct)
+        ):
             return direct
 
         # 2. Tìm trong các subfolder
         fname = os.path.basename(cleaned)
         for sub in CATEGORIES:
             cand = os.path.abspath(os.path.join(DOCS_DIR, sub, fname))
-            if os.path.commonpath([abs_docs, cand]) == abs_docs and os.path.exists(cand) and os.path.isfile(cand):
+            if (
+                os.path.commonpath([abs_docs, cand]) == abs_docs
+                and os.path.exists(cand)
+                and os.path.isfile(cand)
+            ):
                 return cand
         return None
 
-    def list_documents(self) -> List[Dict[str, Any]]:
+    def list_documents(self) -> list[dict[str, Any]]:
         """Lấy danh sách toàn bộ tài liệu phân nhóm theo category kèm trạng thái index."""
         state = load_state()
         all_files = self.scan_all_files()
@@ -581,31 +689,37 @@ class DocumentManager:
             if ftype == "excel":
                 # Đọc số dòng nhanh với openpyxl read_only thay vì parse toàn bộ dataframe với pandas
                 try:
-                    wb = openpyxl.load_workbook(fpath, read_only=True)
-                    sheet = wb.active
-                    row_count = max(0, (sheet.max_row or 1) - 1)
-                    wb.close()
-                except Exception:
+                    with contextlib.closing(
+                        openpyxl.load_workbook(fpath, read_only=True)
+                    ) as wb:
+                        sheet = wb.active
+                        if sheet is not None:
+                            row_count = max(0, (sheet.max_row or 1) - 1)
+                except _EXCEL_ERRORS:
                     row_count = None
 
-            docs.append({
-                "filename": fname,
-                "relative_path": rel_path,
-                "category": category,
-                "file_type": ftype,
-                "size_bytes": size,
-                "size_formatted": self.format_size(size),
-                "modified_at": mtime,
-                "modified_at_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime)),
-                "is_indexable": is_idxable,
-                "is_indexed": is_indexed,
-                "chunk_count": chunk_count,
-                "row_count": row_count
-            })
+            docs.append(
+                {
+                    "filename": fname,
+                    "relative_path": rel_path,
+                    "category": category,
+                    "file_type": ftype,
+                    "size_bytes": size,
+                    "size_formatted": self.format_size(size),
+                    "modified_at": mtime,
+                    "modified_at_str": time.strftime(
+                        "%Y-%m-%d %H:%M:%S", time.localtime(mtime)
+                    ),
+                    "is_indexable": is_idxable,
+                    "is_indexed": is_indexed,
+                    "chunk_count": chunk_count,
+                    "row_count": row_count,
+                }
+            )
 
         return docs
 
-    def get_document_content(self, identifier: str) -> Dict[str, Any]:
+    def get_document_content(self, identifier: str) -> dict[str, Any]:
         """Đọc nội dung chi tiết của một tài liệu."""
         filepath = self.resolve_file_path(identifier)
         if not filepath:
@@ -622,7 +736,9 @@ class DocumentManager:
             rows = []
             for _, r in df.iterrows():
                 rows.append({str(c): str(r[c]) for c in cols})
-            q_col, a_col, kw_col = find_qa_columns(df, allow_fallback=(category == "faq"))
+            q_col, a_col, kw_col = find_qa_columns(
+                df, allow_fallback=(category == "faq")
+            )
             return {
                 "type": "excel",
                 "filename": fname,
@@ -634,7 +750,7 @@ class DocumentManager:
                 "is_qa": bool(category == "faq" and q_col and a_col),
                 "q_col": q_col,
                 "a_col": a_col,
-                "kw_col": kw_col
+                "kw_col": kw_col,
             }
         else:
             with open(filepath, "r", encoding="utf-8") as f:
@@ -644,10 +760,12 @@ class DocumentManager:
                 "filename": fname,
                 "relative_path": rel_path,
                 "category": category,
-                "content": text
+                "content": text,
             }
 
-    async def save_document_content(self, identifier: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    async def save_document_content(
+        self, identifier: str, data: dict[str, Any]
+    ) -> dict[str, Any]:
         """Lưu nội dung chỉnh sửa của file và tự động re-index."""
         filepath = self.resolve_file_path(identifier)
         if not filepath:
@@ -681,10 +799,12 @@ class DocumentManager:
             "message": f"Đã lưu và cập nhật index cho {rel_path}",
             "relative_path": rel_path,
             "filename": fname,
-            "index_result": index_result
+            "index_result": index_result,
         }
 
-    async def upload_file(self, filename: str, content_bytes: bytes, category: Optional[str] = None) -> Dict[str, Any]:
+    async def upload_file(
+        self, filename: str, content_bytes: bytes, category: str | None = None
+    ) -> dict[str, Any]:
         """Lưu file tải lên vào đúng subfolder category và tự động index an toàn."""
         clean_name = os.path.basename(filename.replace("\\", "/"))
 
@@ -714,10 +834,10 @@ class DocumentManager:
             "filename": clean_name,
             "relative_path": rel_path,
             "category": target_sub,
-            "index_result": index_result
+            "index_result": index_result,
         }
 
-    async def delete_document(self, identifier: str) -> Dict[str, Any]:
+    async def delete_document(self, identifier: str) -> dict[str, Any]:
         """Xóa file khỏi thư mục và un-index khỏi database."""
         filepath = self.resolve_file_path(identifier)
         if not filepath:
@@ -733,7 +853,9 @@ class DocumentManager:
 
             if rel_path in state:
                 if client and store:
-                    await asyncio.to_thread(delete_file_from_index, rel_path, state[rel_path], client, store)
+                    await asyncio.to_thread(
+                        delete_file_from_index, rel_path, state[rel_path], client, store
+                    )
                 del state[rel_path]
 
             await asyncio.to_thread(save_state, state)
@@ -743,9 +865,13 @@ class DocumentManager:
 
         await asyncio.to_thread(refresh_domain_caches, rel_path)
 
-        return {"message": f"Đã xóa thành công {rel_path}", "relative_path": rel_path, "filename": fname}
+        return {
+            "message": f"Đã xóa thành công {rel_path}",
+            "relative_path": rel_path,
+            "filename": fname,
+        }
 
-    async def index_single_document(self, identifier: str) -> Dict[str, Any]:
+    async def index_single_document(self, identifier: str) -> dict[str, Any]:
         """Index một tài liệu cụ thể bằng in-process models và client."""
         filepath = self.resolve_file_path(identifier)
         if not filepath:
@@ -755,7 +881,10 @@ class DocumentManager:
         fname = os.path.basename(filepath)
 
         if not is_indexable_doc(rel_path):
-            return {"status": "skipped", "reason": f"File {rel_path} không thuộc diện vector index (dữ liệu gói cước hoặc json)."}
+            return {
+                "status": "skipped",
+                "reason": f"File {rel_path} không thuộc diện vector index (dữ liệu gói cước hoặc json).",
+            }
 
         # Đợi các model nạp xong nếu đang nạp
         if app_state.load_task and not app_state.load_task.done():
@@ -767,27 +896,44 @@ class DocumentManager:
         sparse_model = app_state.sparse_model
 
         if not client or not store or not dense_model or not sparse_model:
-            return {"status": "error", "reason": "Các thành phần AI chưa sẵn sàng để index."}
+            return {
+                "status": "error",
+                "reason": "Các thành phần AI chưa sẵn sàng để index.",
+            }
 
         async with indexing_lock:
             state = await asyncio.to_thread(load_state)
             # Xóa points cũ nếu có
             if rel_path in state:
-                await asyncio.to_thread(delete_file_from_index, rel_path, state[rel_path], client, store)
+                await asyncio.to_thread(
+                    delete_file_from_index, rel_path, state[rel_path], client, store
+                )
                 del state[rel_path]
 
             lower = fname.lower()
             if lower.endswith((".xlsx", ".xls")):
                 doc_ids, point_ids = await asyncio.to_thread(
                     index_single_excel_file,
-                    filepath, rel_path, client, store, dense_model, sparse_model
+                    filepath,
+                    rel_path,
+                    client,
+                    store,
+                    dense_model,
+                    sparse_model,
                 )
             else:
                 markdown_splitter, parent_splitter, child_splitter = init_splitters()
                 doc_ids, point_ids = await asyncio.to_thread(
                     index_single_markdown_file,
-                    filepath, rel_path, client, store, dense_model, sparse_model,
-                    markdown_splitter, parent_splitter, child_splitter
+                    filepath,
+                    rel_path,
+                    client,
+                    store,
+                    dense_model,
+                    sparse_model,
+                    markdown_splitter,
+                    parent_splitter,
+                    child_splitter,
                 )
 
             file_hash = await asyncio.to_thread(get_file_hash, filepath)
@@ -796,7 +942,7 @@ class DocumentManager:
                 "doc_ids": doc_ids,
                 "point_ids": point_ids,
                 "category": determine_category(rel_path),
-                "updated_at": time.time()
+                "updated_at": time.time(),
             }
             await asyncio.to_thread(save_state, state)
 
@@ -805,10 +951,10 @@ class DocumentManager:
             "relative_path": rel_path,
             "filename": fname,
             "chunks_count": len(doc_ids),
-            "points_count": len(point_ids)
+            "points_count": len(point_ids),
         }
 
-    async def sync_all_documents(self) -> Dict[str, Any]:
+    async def sync_all_documents(self) -> dict[str, Any]:
         """Đồng bộ toàn bộ các thay đổi trong docs/ (thêm mới, chỉnh sửa, xóa) qua các subfolder."""
         if app_state.load_task and not app_state.load_task.done():
             await app_state.load_task
@@ -822,6 +968,7 @@ class DocumentManager:
             return {"status": "error", "reason": "Các thành phần AI chưa sẵn sàng."}
 
         async with indexing_lock:
+
             def _scan_and_hash():
                 st = load_state()
                 files = self.scan_all_files()
@@ -830,7 +977,7 @@ class DocumentManager:
                     if is_indexable_doc(item["relative_path"]):
                         curr[item["relative_path"]] = {
                             "hash": get_file_hash(item["full_path"]),
-                            "full_path": item["full_path"]
+                            "full_path": item["full_path"],
                         }
                 return st, curr
 
@@ -841,35 +988,54 @@ class DocumentManager:
             added_keys = [k for k in current_files if k not in saved_keys]
             deleted_keys = [k for k in saved_keys if k not in current_files]
             modified_keys = [
-                k for k in current_files
+                k
+                for k in current_files
                 if k in saved_keys and current_files[k]["hash"] != state[k].get("hash")
             ]
 
             # 1. Xóa file đã mất
             for k in deleted_keys:
-                await asyncio.to_thread(delete_file_from_index, k, state[k], client, store)
+                await asyncio.to_thread(
+                    delete_file_from_index, k, state[k], client, store
+                )
                 del state[k]
 
             # 2. Re-index file sửa đổi
             markdown_splitter, parent_splitter, child_splitter = init_splitters()
             for k in modified_keys:
-                await asyncio.to_thread(delete_file_from_index, k, state[k], client, store)
+                await asyncio.to_thread(
+                    delete_file_from_index, k, state[k], client, store
+                )
                 fpath = current_files[k]["full_path"]
                 if k.lower().endswith((".xlsx", ".xls")):
                     doc_ids, point_ids = await asyncio.to_thread(
-                        index_single_excel_file, fpath, k, client, store, dense_model, sparse_model
+                        index_single_excel_file,
+                        fpath,
+                        k,
+                        client,
+                        store,
+                        dense_model,
+                        sparse_model,
                     )
                 else:
                     doc_ids, point_ids = await asyncio.to_thread(
-                        index_single_markdown_file, fpath, k, client, store, dense_model, sparse_model,
-                        markdown_splitter, parent_splitter, child_splitter
+                        index_single_markdown_file,
+                        fpath,
+                        k,
+                        client,
+                        store,
+                        dense_model,
+                        sparse_model,
+                        markdown_splitter,
+                        parent_splitter,
+                        child_splitter,
                     )
                 state[k] = {
                     "hash": current_files[k]["hash"],
                     "doc_ids": doc_ids,
                     "point_ids": point_ids,
                     "category": determine_category(k),
-                    "updated_at": time.time()
+                    "updated_at": time.time(),
                 }
 
             # 3. Index file thêm mới
@@ -877,19 +1043,33 @@ class DocumentManager:
                 fpath = current_files[k]["full_path"]
                 if k.lower().endswith((".xlsx", ".xls")):
                     doc_ids, point_ids = await asyncio.to_thread(
-                        index_single_excel_file, fpath, k, client, store, dense_model, sparse_model
+                        index_single_excel_file,
+                        fpath,
+                        k,
+                        client,
+                        store,
+                        dense_model,
+                        sparse_model,
                     )
                 else:
                     doc_ids, point_ids = await asyncio.to_thread(
-                        index_single_markdown_file, fpath, k, client, store, dense_model, sparse_model,
-                        markdown_splitter, parent_splitter, child_splitter
+                        index_single_markdown_file,
+                        fpath,
+                        k,
+                        client,
+                        store,
+                        dense_model,
+                        sparse_model,
+                        markdown_splitter,
+                        parent_splitter,
+                        child_splitter,
                     )
                 state[k] = {
                     "hash": current_files[k]["hash"],
                     "doc_ids": doc_ids,
                     "point_ids": point_ids,
                     "category": determine_category(k),
-                    "indexed_at": time.time()
+                    "indexed_at": time.time(),
                 }
 
             await asyncio.to_thread(save_state, state)
@@ -900,7 +1080,7 @@ class DocumentManager:
             "added": added_keys,
             "modified": modified_keys,
             "deleted": deleted_keys,
-            "total_changes": len(added_keys) + len(modified_keys) + len(deleted_keys)
+            "total_changes": len(added_keys) + len(modified_keys) + len(deleted_keys),
         }
 
 

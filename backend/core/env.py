@@ -1,10 +1,20 @@
+import io
+import logging
 import os
 import sys
+
 from dotenv import load_dotenv
+
 from backend.core.config import ENV_FILE
 
-if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
-    sys.stdout.reconfigure(encoding='utf-8')
+logger = logging.getLogger(__name__)
+
+if (
+    isinstance(sys.stdout, io.TextIOWrapper)
+    and sys.stdout.encoding
+    and sys.stdout.encoding.lower() != "utf-8"
+):
+    sys.stdout.reconfigure(encoding="utf-8")
 
 
 def sync_windows_registry_env():
@@ -13,22 +23,26 @@ def sync_windows_registry_env():
         return
     try:
         import winreg
-        targets = [
-            (winreg.HKEY_CURRENT_USER, r"Environment"),
-            (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
-        ]
-        for hive, subkey in targets:
-            try:
-                with winreg.OpenKey(hive, subkey) as key:
-                    count = winreg.QueryInfoKey(key)[1]
-                    for i in range(count):
-                        name, val, _ = winreg.EnumValue(key, i)
-                        if name not in os.environ and isinstance(val, str):
-                            os.environ[name] = val
-            except Exception:
-                pass
-    except Exception:
-        pass
+    except ImportError:
+        return
+
+    targets = [
+        (winreg.HKEY_CURRENT_USER, r"Environment"),
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+    ]
+    for hive, subkey in targets:
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                count = winreg.QueryInfoKey(key)[1]
+                for i in range(count):
+                    name, val, _ = winreg.EnumValue(key, i)
+                    if name not in os.environ and isinstance(val, str):
+                        os.environ[name] = val
+        except OSError as e:
+            logger.debug("Không đọc được khóa Registry %s: %s", subkey, e)
 
 
 def load_environment():

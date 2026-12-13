@@ -1,9 +1,11 @@
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
-from typesafe_sdk import TypeSafeClient, Noul, NoulCriteria
-from qdrant_client import models
+
 from langchain_huggingface import HuggingFaceEndpointEmbeddings
+from qdrant_client import models
+from typesafe_sdk import Noul, NoulCriteria, TypeSafeClient
+
 from backend.core.config import COLLECTION_NAME, EMBEDDING_MODEL, RERANKER_MODEL
 from backend.tools.schemas import SearchResultItem
 
@@ -45,7 +47,7 @@ class JevReranker:
                 return float(response.nouls["is_relevant"].noul)
             except Exception as e:
                 logger.error("JevReranker error: %s", e)
-                raise e
+                raise
 
         with ThreadPoolExecutor(max_workers=min(self.max_workers, len(pairs))) as pool:
             scores = list(pool.map(score_pair, pairs))
@@ -73,12 +75,14 @@ def search_and_rerank(
     collection_name: str = COLLECTION_NAME,
     score_threshold: float = 0.6,
     top_k: int | None = None,
-    filter: models.Filter | None = None
+    filter: models.Filter | None = None,
 ) -> list[SearchResultItem]:
     # Embed query song song (Dense API + Sparse local)
     with ThreadPoolExecutor(max_workers=2) as pool:
         dense_future = pool.submit(dense_model.embed_query, query)
-        sparse_future = pool.submit(lambda q: list(sparse_model.embed([q]))[0], query)
+        sparse_future = pool.submit(
+            lambda q: next(iter(sparse_model.embed([q]))), query
+        )
         query_dense_vec = dense_future.result()
         query_sparse_res = sparse_future.result()
 
@@ -95,7 +99,7 @@ def search_and_rerank(
             models.Prefetch(
                 query=models.SparseVector(
                     indices=query_sparse_res.indices.tolist(),
-                    values=query_sparse_res.values.tolist()
+                    values=query_sparse_res.values.tolist(),
                 ),
                 using="sparse",
                 limit=20,
@@ -134,22 +138,26 @@ def search_and_rerank(
 
     scored_parents: list[SearchResultItem] = []
     for (pid, pdoc), score in zip(valid_parents, rerank_scores):
-        scored_parents.append(SearchResultItem(
-            parent_id=pid,
-            score=float(score),
-            source=os.path.basename(pdoc.metadata.get('file_path', 'Unknown')),
-            content=pdoc.page_content,
-            metadata=pdoc.metadata or {}
-        ))
+        scored_parents.append(
+            SearchResultItem(
+                parent_id=pid,
+                score=float(score),
+                source=os.path.basename(pdoc.metadata.get("file_path", "Unknown")),
+                content=pdoc.page_content,
+                metadata=pdoc.metadata or {},
+            )
+        )
     scored_parents.sort(key=lambda x: x.score, reverse=True)
 
     logger.debug(
         "Query: '%s' | Qdrant child points: %d | Unique parent chunks: %d\n%s",
-        query, len(results.points), len(scored_parents),
+        query,
+        len(results.points),
+        len(scored_parents),
         "\n".join(
             f"  Rank {rank}: score={item.score:.4f} | Source: {item.source} | Content: {item.content.replace(chr(10), ' ')[:120]}"
             for rank, item in enumerate(scored_parents, 1)
-        )
+        ),
     )
 
     # Lọc theo ngưỡng score và lấy tối đa top_k parent documents
@@ -161,5 +169,9 @@ def search_and_rerank(
         if top_k is not None and len(retrieved_parents) >= top_k:
             break
 
-    logger.debug("-> Retrieved parents count (threshold >= %s): %d", score_threshold, len(retrieved_parents))
+    logger.debug(
+        "-> Retrieved parents count (threshold >= %s): %d",
+        score_threshold,
+        len(retrieved_parents),
+    )
     return retrieved_parents

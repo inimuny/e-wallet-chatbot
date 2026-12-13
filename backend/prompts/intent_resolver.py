@@ -1,5 +1,9 @@
-def get_intent_resolver_prompt(query: str, uncertainty_reason: str, history_context_text: str = "") -> str:
-    history_sec = history_context_text if history_context_text else "(Không có ngữ cảnh lịch sử)"
+def get_intent_resolver_prompt(
+    query: str, uncertainty_reason: str, history_context_text: str = ""
+) -> str:
+    history_sec = (
+        history_context_text if history_context_text else "(Không có ngữ cảnh lịch sử)"
+    )
     return f"""Bạn là công cụ phân tích và giải quyết ý định người dùng (Intent Resolver) cho trợ lý ảo ví điện tử và viễn thông.
 Nhiệm vụ của bạn là giải quyết sự không chắc chắn về ý định của người dùng bằng quy trình 3 bước chặt chẽ:
 

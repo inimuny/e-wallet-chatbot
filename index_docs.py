@@ -1,37 +1,46 @@
+import argparse
+import contextlib
+import json
 import os
+import shutil
 import sys
 import time
-import shutil
-import json
-import argparse
+import zipfile
 
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 
-from qdrant_client import QdrantClient, models
-from langchain_core.documents import Document
+from fastembed import SparseTextEmbedding
 from langchain_classic.storage import LocalFileStore
 from langchain_classic.storage.encoder_backed import EncoderBackedStore
-from fastembed import SparseTextEmbedding
-
-from backend.services.retrieval import get_dense_embedding_model
+from langchain_core.documents import Document
+from openpyxl.utils.exceptions import InvalidFileException
+from qdrant_client import QdrantClient, models
 
 from backend.core.config import (
-    QDRANT_PATH, STORE_PATH, DOCS_DIR, STATE_FILE,
-    COLLECTION_NAME, CATEGORIES, TELECOM_EXCEL_FILE, TELECOM_PACKAGES_FILE, SPARSE_MODEL
+    COLLECTION_NAME,
+    DOCS_DIR,
+    QDRANT_PATH,
+    SPARSE_MODEL,
+    STATE_FILE,
+    STORE_PATH,
+    TELECOM_EXCEL_FILE,
+    TELECOM_PACKAGES_FILE,
 )
-
 from backend.services.doc_manager import (
-    is_indexable_doc,
+    convert_telecom_excel_to_json,
+    delete_file_from_index,
     determine_category,
     get_file_hash,
+    init_splitters,
+    is_indexable_doc,
     load_state,
     save_state,
-    init_splitters,
-    convert_telecom_excel_to_json,
-    index_single_excel_file as doc_index_excel,
-    index_single_markdown_file as doc_index_markdown,
-    delete_file_from_index
 )
+from backend.services.doc_manager import index_single_excel_file as doc_index_excel
+from backend.services.doc_manager import (
+    index_single_markdown_file as doc_index_markdown,
+)
+from backend.services.retrieval import get_dense_embedding_model
 
 
 def scan_indexable_files():
@@ -56,14 +65,16 @@ def init_embeddings():
     return dense_model, sparse_model
 
 
-def init_store():
+def init_store() -> EncoderBackedStore[str, Document]:
     """Khởi tạo LocalFileStore và EncoderBackedStore lưu trữ parent documents."""
     fs = LocalFileStore(STORE_PATH)
-    store = EncoderBackedStore(
+    store = EncoderBackedStore[str, Document](
         store=fs,
-        key_encoder=lambda x: x,
+        key_encoder=str,
         value_serializer=lambda doc: json.dumps(doc.model_dump()).encode("utf-8"),
-        value_deserializer=lambda bytes_data: Document(**json.loads(bytes_data.decode("utf-8")))
+        value_deserializer=lambda bytes_data: Document(
+            **json.loads(bytes_data.decode("utf-8"))
+        ),
     )
     return store
 
@@ -80,11 +91,8 @@ def run_reset():
         shutil.rmtree(QDRANT_PATH, ignore_errors=True)
     if os.path.exists(STORE_PATH):
         shutil.rmtree(STORE_PATH, ignore_errors=True)
-    if os.path.exists(STATE_FILE):
-        try:
-            os.remove(STATE_FILE)
-        except Exception:
-            pass
+    with contextlib.suppress(OSError):
+        os.remove(STATE_FILE)
 
     os.makedirs(QDRANT_PATH, exist_ok=True)
     os.makedirs(STORE_PATH, exist_ok=True)
@@ -93,8 +101,12 @@ def run_reset():
     client = QdrantClient(path=QDRANT_PATH)
     client.create_collection(
         collection_name=COLLECTION_NAME,
-        vectors_config={"dense": models.VectorParams(size=768, distance=models.Distance.COSINE)},
-        sparse_vectors_config={"sparse": models.SparseVectorParams(modifier=models.Modifier.IDF)}
+        vectors_config={
+            "dense": models.VectorParams(size=768, distance=models.Distance.COSINE)
+        },
+        sparse_vectors_config={
+            "sparse": models.SparseVectorParams(modifier=models.Modifier.IDF)
+        },
     )
 
     store = init_store()
@@ -111,24 +123,35 @@ def run_reset():
         filepath = file_map[rel_key]
         print(f"[{idx}/{len(rel_keys)}] Đang xử lý {rel_key}...")
         if rel_key.lower().endswith((".xlsx", ".xls")):
-            doc_ids, point_ids = doc_index_excel(filepath, rel_key, client, store, dense_model, sparse_model)
+            doc_ids, point_ids = doc_index_excel(
+                filepath, rel_key, client, store, dense_model, sparse_model
+            )
         else:
             doc_ids, point_ids = doc_index_markdown(
-                filepath, rel_key, client, store, dense_model, sparse_model,
-                markdown_splitter, parent_splitter, child_splitter
+                filepath,
+                rel_key,
+                client,
+                store,
+                dense_model,
+                sparse_model,
+                markdown_splitter,
+                parent_splitter,
+                child_splitter,
             )
         new_state[rel_key] = {
             "hash": get_file_hash(filepath),
             "doc_ids": doc_ids,
             "point_ids": point_ids,
             "category": determine_category(rel_key),
-            "indexed_at": time.time()
+            "indexed_at": time.time(),
         }
 
     save_state(new_state)
     client.close()
     print("\n" + "=" * 60)
-    print(f"Hoàn tất Reset & Index! Đã index thành công {len(rel_keys)} files vào database.")
+    print(
+        f"Hoàn tất Reset & Index! Đã index thành công {len(rel_keys)} files vào database."
+    )
     print("=" * 60)
 
 
@@ -140,7 +163,9 @@ def run_update():
 
     state = load_state()
     if not os.path.exists(QDRANT_PATH) or not state:
-        print("Chưa tìm thấy database hoặc trạng thái index trước đó. Tự động chuyển sang index lại từ đầu...")
+        print(
+            "Chưa tìm thấy database hoặc trạng thái index trước đó. Tự động chuyển sang index lại từ đầu..."
+        )
         run_reset()
         return
 
@@ -150,11 +175,17 @@ def run_update():
 
     added_files = [f for f in current_files if f not in saved_files]
     deleted_files = [f for f in saved_files if f not in current_files]
-    modified_files = [f for f in current_files if f in saved_files and current_files[f] != state[f].get("hash")]
+    modified_files = [
+        f
+        for f in current_files
+        if f in saved_files and current_files[f] != state[f].get("hash")
+    ]
 
     total_changes = len(added_files) + len(modified_files) + len(deleted_files)
     if total_changes == 0:
-        print("Không có file nào thay đổi (thêm, sửa, xóa). Database đã ở trạng thái mới nhất!")
+        print(
+            "Không có file nào thay đổi (thêm, sửa, xóa). Database đã ở trạng thái mới nhất!"
+        )
         return
 
     print(f"Phát hiện {total_changes} thay đổi:")
@@ -186,18 +217,27 @@ def run_update():
             delete_file_from_index(rel_path, state[rel_path], client, store)
             filepath = file_map[rel_path]
             if rel_path.lower().endswith((".xlsx", ".xls")):
-                doc_ids, point_ids = doc_index_excel(filepath, rel_path, client, store, dense_model, sparse_model)
+                doc_ids, point_ids = doc_index_excel(
+                    filepath, rel_path, client, store, dense_model, sparse_model
+                )
             else:
                 doc_ids, point_ids = doc_index_markdown(
-                    filepath, rel_path, client, store, dense_model, sparse_model,
-                    markdown_splitter, parent_splitter, child_splitter
+                    filepath,
+                    rel_path,
+                    client,
+                    store,
+                    dense_model,
+                    sparse_model,
+                    markdown_splitter,
+                    parent_splitter,
+                    child_splitter,
                 )
             state[rel_path] = {
                 "hash": current_files[rel_path],
                 "doc_ids": doc_ids,
                 "point_ids": point_ids,
                 "category": determine_category(rel_path),
-                "updated_at": time.time()
+                "updated_at": time.time(),
             }
 
         # Thêm mới
@@ -205,28 +245,39 @@ def run_update():
             print(f"-> Đang index file mới: {rel_path}...")
             filepath = file_map[rel_path]
             if rel_path.lower().endswith((".xlsx", ".xls")):
-                doc_ids, point_ids = doc_index_excel(filepath, rel_path, client, store, dense_model, sparse_model)
+                doc_ids, point_ids = doc_index_excel(
+                    filepath, rel_path, client, store, dense_model, sparse_model
+                )
             else:
                 doc_ids, point_ids = doc_index_markdown(
-                    filepath, rel_path, client, store, dense_model, sparse_model,
-                    markdown_splitter, parent_splitter, child_splitter
+                    filepath,
+                    rel_path,
+                    client,
+                    store,
+                    dense_model,
+                    sparse_model,
+                    markdown_splitter,
+                    parent_splitter,
+                    child_splitter,
                 )
             state[rel_path] = {
                 "hash": current_files[rel_path],
                 "doc_ids": doc_ids,
                 "point_ids": point_ids,
                 "category": determine_category(rel_path),
-                "indexed_at": time.time()
+                "indexed_at": time.time(),
             }
 
     save_state(state)
     client.close()
     print("\n" + "=" * 60)
-    print(f"Cập nhật hoàn tất! (Thêm: {len(added_files)}, Sửa: {len(modified_files)}, Xóa: {len(deleted_files)})")
+    print(
+        f"Cập nhật hoàn tất! (Thêm: {len(added_files)}, Sửa: {len(modified_files)}, Xóa: {len(deleted_files)})"
+    )
     print("=" * 60)
 
 
-def excel_to_json(excel_path: str = None, json_path: str = None):
+def excel_to_json(excel_path: str | None = None, json_path: str | None = None):
     """Chế độ 3: Chuyển đổi nội dung Excel sang file JSON."""
     excel_path = excel_path or TELECOM_EXCEL_FILE
     json_path = json_path or TELECOM_PACKAGES_FILE
@@ -241,9 +292,18 @@ def excel_to_json(excel_path: str = None, json_path: str = None):
 
     try:
         count = convert_telecom_excel_to_json(excel_path, json_path)
-        print(f"Đã chuyển đổi thành công {count} gói cước từ '{excel_path}' sang '{json_path}'.")
+        print(
+            f"Đã chuyển đổi thành công {count} gói cước từ '{excel_path}' sang '{json_path}'."
+        )
         print("=" * 60)
-    except Exception as e:
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        zipfile.BadZipFile,
+        InvalidFileException,
+    ) as e:
         print(f"Đã xảy ra lỗi khi chuyển đổi Excel sang JSON: {e}")
 
 
@@ -252,16 +312,35 @@ def main():
         description="Quản lý indexing tài liệu và chuyển đổi dữ liệu."
     )
     parser.add_argument(
-        "-m", "--mode",
+        "-m",
+        "--mode",
         choices=["reset", "update", "convert"],
-        help="Chế độ thực thi: 'reset' (xóa database index lại từ đầu), 'update' (cập nhật file thay đổi), 'convert' (convert excel sang json)"
+        help="Chế độ thực thi: 'reset' (xóa database index lại từ đầu), 'update' (cập nhật file thay đổi), 'convert' (convert excel sang json)",
     )
-    parser.add_argument("--reset", action="store_true", help="Chế độ xóa database index lại từ đầu")
-    parser.add_argument("--update", action="store_true", help="Chế độ cập nhật database dựa trên các file thay đổi (thêm, sửa, xoá)")
-    parser.add_argument("--convert", action="store_true", help="Chế độ chuyển đổi file Excel sang JSON")
+    parser.add_argument(
+        "--reset", action="store_true", help="Chế độ xóa database index lại từ đầu"
+    )
+    parser.add_argument(
+        "--update",
+        action="store_true",
+        help="Chế độ cập nhật database dựa trên các file thay đổi (thêm, sửa, xoá)",
+    )
+    parser.add_argument(
+        "--convert", action="store_true", help="Chế độ chuyển đổi file Excel sang JSON"
+    )
 
-    parser.add_argument("--excel", type=str, default=None, help=f"Đường dẫn file Excel đầu vào (dùng cho chế độ convert, mặc định: {TELECOM_EXCEL_FILE})")
-    parser.add_argument("--json", type=str, default=None, help=f"Đường dẫn file JSON đầu ra (dùng cho chế độ convert, mặc định: {TELECOM_PACKAGES_FILE})")
+    parser.add_argument(
+        "--excel",
+        type=str,
+        default=None,
+        help=f"Đường dẫn file Excel đầu vào (dùng cho chế độ convert, mặc định: {TELECOM_EXCEL_FILE})",
+    )
+    parser.add_argument(
+        "--json",
+        type=str,
+        default=None,
+        help=f"Đường dẫn file JSON đầu ra (dùng cho chế độ convert, mặc định: {TELECOM_PACKAGES_FILE})",
+    )
 
     args = parser.parse_args()
 
@@ -276,9 +355,15 @@ def main():
     if not mode:
         parser.print_help()
         print("\n[HƯỚNG DẪN] Vui lòng chọn một trong 3 chế độ thực thi:")
-        print("  1. Xóa database index lại từ đầu : python index_docs.py --mode reset   (hoặc --reset)")
-        print("  2. Cập nhật database theo thay đổi: python index_docs.py --mode update  (hoặc --update)")
-        print("  3. Convert Excel sang JSON        : python index_docs.py --mode convert (hoặc --convert)")
+        print(
+            "  1. Xóa database index lại từ đầu : python index_docs.py --mode reset   (hoặc --reset)"
+        )
+        print(
+            "  2. Cập nhật database theo thay đổi: python index_docs.py --mode update  (hoặc --update)"
+        )
+        print(
+            "  3. Convert Excel sang JSON        : python index_docs.py --mode convert (hoặc --convert)"
+        )
         sys.exit(1)
 
     if mode == "reset":

@@ -1,49 +1,60 @@
+import json
 import logging
 import os
-import json
-from typing import Optional, List
+
 from backend.core.config import TELECOM_PACKAGES_FILE
 from backend.tools.schemas import TelecomPackage, ToolResultItem
 
 logger = logging.getLogger(__name__)
 
 
-def load_package_data() -> List[TelecomPackage]:
+def load_package_data() -> list[TelecomPackage]:
     """Tải và parse dữ liệu các gói cước từ file cấu hình TELECOM_PACKAGES_FILE."""
-    package_data: List[TelecomPackage] = []
+    package_data: list[TelecomPackage] = []
     try:
         if os.path.exists(TELECOM_PACKAGES_FILE):
             with open(TELECOM_PACKAGES_FILE, "r", encoding="utf-8") as f:
                 raw_data = json.load(f)
-            for item in raw_data:
-                meta = item.get("metadata", {})
-                try:
-                    price = meta.get("gia_vnd", 0)
-                    cycle = meta.get("chu_ky_d", 0)
-                    data_gb = meta.get("trung_binh_ngay", 0)
-                    package_data.append(TelecomPackage(
-                        package_name=str(meta.get("ten_goi", "")),
-                        price_vnd=float(price) if price != "" else 0.0,
-                        cycle_days=int(cycle) if cycle != "" else 0,
-                        data_gb_per_day=float(data_gb) if data_gb != "" else 0.0
-                    ))
-                except (ValueError, TypeError) as row_err:
-                    logger.warning("Skipping invalid telecom package entry %s: %s", meta, row_err)
-    except Exception as e:
+            if isinstance(raw_data, list):
+                for item in raw_data:
+                    if not isinstance(item, dict):
+                        continue
+                    meta = item.get("metadata", {})
+                    try:
+                        price = meta.get("gia_vnd", 0)
+                        cycle = meta.get("chu_ky_d", 0)
+                        data_gb = meta.get("trung_binh_ngay", 0)
+                        package_data.append(
+                            TelecomPackage(
+                                package_name=str(meta.get("ten_goi", "")),
+                                price_vnd=float(price) if price != "" else 0.0,
+                                cycle_days=int(cycle) if cycle != "" else 0,
+                                data_gb_per_day=(
+                                    float(data_gb) if data_gb != "" else 0.0
+                                ),
+                            )
+                        )
+                    except (ValueError, TypeError) as row_err:
+                        logger.warning(
+                            "Skipping invalid telecom package entry %s: %s",
+                            meta,
+                            row_err,
+                        )
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as e:
         logger.error("Error reading package file: %s", e)
 
     return package_data
 
 
 def execute_search_telecom_packages(
-    package_name: Optional[str] = None,
-    price_min: Optional[float] = None,
-    price_max: Optional[float] = None,
-    cycle_days_min: Optional[int] = None,
-    cycle_days_max: Optional[int] = None,
-    data_gb_per_day_min: Optional[float] = None,
-    data_gb_per_day_max: Optional[float] = None,
-    packages: Optional[List[TelecomPackage]] = None
+    package_name: str | None = None,
+    price_min: float | None = None,
+    price_max: float | None = None,
+    cycle_days_min: int | None = None,
+    cycle_days_max: int | None = None,
+    data_gb_per_day_min: float | None = None,
+    data_gb_per_day_max: float | None = None,
+    packages: list[TelecomPackage] | None = None,
 ) -> ToolResultItem:
     """Tìm kiếm, sắp xếp tối ưu các gói cước điện thoại dựa trên tiêu chí và đóng gói ToolResultItem."""
     package_list = packages if packages is not None else load_package_data()
@@ -74,14 +85,20 @@ def execute_search_telecom_packages(
             "Package Name": pkg_name,
             "Price (VND)": price_val,
             "Cycle (days)": cycle_val,
-            "Data per day (GB)": data_val
+            "Data per day (GB)": data_val,
         }
         results.append((formatted, cycle_val, price_val))
 
     if not results:
-        res_text = json.dumps({"error": "Không tìm thấy gói cước nào thoả mãn."}, ensure_ascii=False)
+        res_text = json.dumps(
+            {"error": "Không tìm thấy gói cước nào thoả mãn."}, ensure_ascii=False
+        )
     else:
-        target = sum(v) / len(v) if (v := {cycle_days_min, cycle_days_max} - {None}) else None
+        target = (
+            sum(v) / len(v)
+            if (v := [x for x in (cycle_days_min, cycle_days_max) if x is not None])
+            else None
+        )
         if target:
             results = sorted(results, key=lambda x: (abs(x[1] - target), x[2]))
         else:
@@ -99,9 +116,9 @@ def execute_search_telecom_packages(
         "cycle_days_min": cycle_days_min,
         "cycle_days_max": cycle_days_max,
         "data_gb_per_day_min": data_gb_per_day_min,
-        "data_gb_per_day_max": data_gb_per_day_max
+        "data_gb_per_day_max": data_gb_per_day_max,
     }
-    args_str = ", ".join([f"{k}={repr(v)}" for k, v in args_dict.items() if v is not None])
+    args_str = ", ".join([f"{k}={v!r}" for k, v in args_dict.items() if v is not None])
     short_res = res_text[:2500] + "..." if len(res_text) > 2500 else res_text
     tool_log = f"**[GỌI TOOL]**\n\n`search_telecom_packages({args_str})`\n\n```\n{short_res}\n```\n"
 
@@ -109,5 +126,5 @@ def execute_search_telecom_packages(
         tool="search_telecom_packages",
         context_block=ctx_block,
         tool_log=tool_log,
-        data=res_text
+        data=res_text,
     )

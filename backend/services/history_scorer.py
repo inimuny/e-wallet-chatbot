@@ -1,9 +1,10 @@
 import logging
-from typing import List, Dict, Any, Tuple
 from concurrent.futures import ThreadPoolExecutor
-from typesafe_sdk import TypeSafeClient, Noul, NoulCriteria
+
+from typesafe_sdk import Noul, NoulCriteria, TypeSafeClient, TypeSafeError
+
 from backend.core.config import RERANKER_MODEL
-from backend.tools.schemas import HistoryEvalResult, ConversationTurn
+from backend.tools.schemas import ConversationTurn, HistoryEvalResult
 
 logger = logging.getLogger(__name__)
 
@@ -23,8 +24,8 @@ class HistoryScorer:
             ),
             criteria=NoulCriteria(
                 true="Tin nhắn lịch sử có nội dung liên quan trực tiếp, cung cấp dữ liệu giải đáp hoặc là đối tượng ngữ cảnh mà câu hỏi hiện tại đang quy chiếu tới.",
-                false="Tin nhắn lịch sử không liên quan đến câu hỏi hiện tại hoặc thuộc về một chủ đề/ngữ cảnh hoàn toàn khác."
-            )
+                false="Tin nhắn lịch sử không liên quan đến câu hỏi hiện tại hoặc thuộc về một chủ đề/ngữ cảnh hoàn toàn khác.",
+            ),
         )
 
     def format_turn_content(self, turn: ConversationTurn) -> str:
@@ -34,33 +35,35 @@ class HistoryScorer:
             parts.append(f"AI: {ai_out}")
         return "\n".join(parts)
 
-    def score_single(self, current_query: str, turn: ConversationTurn, diff: int) -> float:
+    def score_single(
+        self, current_query: str, turn: ConversationTurn, diff: int
+    ) -> float:
         content = self.format_turn_content(turn)
         state = {
             "current_query": current_query,
             "current_query_position": "Câu hỏi hiện tại",
             "historical_message_position": f"{diff} message trước câu hỏi hiện tại",
-            "historical_message_content": content
+            "historical_message_content": content,
         }
         try:
             resp = self.client.system_one(
                 state=state,
                 questions={"relevance": self.relevance_question},
-                model=self.model
+                model=self.model,
             )
             score = float(resp.nouls["relevance"].noul)
             return round(score, 4)
-        except Exception as e:
+        except (TypeSafeError, KeyError, ValueError, TypeError, OSError) as e:
             logger.error("[HistoryScorer Error] Message %s: %s", turn.id, e)
             return 0.0
 
     def evaluate_recent_history(
         self,
         current_query: str,
-        recent_turns: List[ConversationTurn],
-        r_matrix: Dict[Tuple[int, int], float],
+        recent_turns: list[ConversationTurn],
+        r_matrix: dict[tuple[int, int], float],
         a: float = 0.5,
-        threshold: float = 0.7
+        threshold: float = 0.7,
     ) -> HistoryEvalResult:
         """
         Đánh giá mức độ tương đồng giữa current_query và tối đa 10 message gần nhất.
@@ -73,7 +76,7 @@ class HistoryScorer:
                 scored_messages=[],
                 valid_context=[],
                 context_text="",
-                debug_text=debug_text
+                debug_text=debug_text,
             )
 
         # 1. Tính d_i song song bằng ThreadPoolExecutor
@@ -104,7 +107,9 @@ class HistoryScorer:
                 other_id = other_turn.id
                 if other_id == turn_id:
                     continue
-                r_val = r_matrix.get((turn_id, other_id), r_matrix.get((other_id, turn_id), 0.0))
+                r_val = r_matrix.get(
+                    (turn_id, other_id), r_matrix.get((other_id, turn_id), 0.0)
+                )
                 r_ij_list.append((other_id, other_diff, round(r_val, 4)))
 
                 denom = d_i + r_val
@@ -122,16 +127,18 @@ class HistoryScorer:
                 u_i = d_i
 
             u_i = round(u_i, 4)
-            scored_messages.append({
-                "turn": turn,
-                "turn_id": turn_id,
-                "diff": diff,
-                "d_i": d_i,
-                "r_ij_list": r_ij_list,
-                "avg_bridge": round(avg_bridge, 4),
-                "u_i": u_i,
-                "passed": u_i >= threshold
-            })
+            scored_messages.append(
+                {
+                    "turn": turn,
+                    "turn_id": turn_id,
+                    "diff": diff,
+                    "d_i": d_i,
+                    "r_ij_list": r_ij_list,
+                    "avg_bridge": round(avg_bridge, 4),
+                    "u_i": u_i,
+                    "passed": u_i >= threshold,
+                }
+            )
 
         # 3. Lọc các message đạt ngưỡng score >= 0.7 làm context cho LLM
         valid_messages = [item for item in scored_messages if item["passed"]]
@@ -143,7 +150,9 @@ class HistoryScorer:
             diff = item["diff"]
             u_score = item["u_i"]
 
-            block_lines = [f"- Tin nhắn ({diff} message trước | Độ tương đồng: {u_score:.4f}):"]
+            block_lines = [
+                f"- Tin nhắn ({diff} message trước | Độ tương đồng: {u_score:.4f}):"
+            ]
             block_lines.append(f"  User: {turn.user_query}")
             block_lines.append(f"  AI: {turn.agent_output}")
             context_blocks.append("\n".join(block_lines))
@@ -154,9 +163,7 @@ class HistoryScorer:
         if not valid_messages_sorted:
             debug_text = "History context: 0 messages\n"
         else:
-            debug_lines = [
-                f"History context: {len(valid_messages_sorted)} messages  "
-            ]
+            debug_lines = [f"History context: {len(valid_messages_sorted)} messages  "]
             for item in valid_messages_sorted:
                 diff = item["diff"]
                 turn_id = item["turn_id"]
@@ -169,7 +176,7 @@ class HistoryScorer:
             scored_messages=scored_messages,
             valid_context=valid_messages_sorted,
             context_text=context_text,
-            debug_text=debug_text
+            debug_text=debug_text,
         )
 
 

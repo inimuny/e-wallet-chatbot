@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -e
+
+cd "$(dirname "$(readlink -f "$0")")"
+
+if [ ! -x ".venv/bin/uvicorn" ] || [ ! -x ".venv/bin/python" ]; then
+    echo "Error: missing .venv/bin/uvicorn. Run: rm -rf .venv && uv sync" >&2
+    exit 1
+fi
+
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+
+if ! command -v npm >/dev/null 2>&1; then
+    echo "Error: npm not found. Install Node.js & npm first." >&2
+    exit 1
+fi
+
+read -r HOST BACKEND_PORT FRONTEND_PORT < <(
+    ./.venv/bin/python -c "from backend.core.config import HOST, BACKEND_PORT, FRONTEND_PORT; print(HOST, BACKEND_PORT, FRONTEND_PORT)"
+)
+
+PID_DIR="runtime/pids"
+STOPPED=0
+
+cleanup() {
+    [ "$STOPPED" -eq 1 ] && exit 0
+    STOPPED=1
+    printf "\nStopping services..."
+    for pid_file in "$PID_DIR/backend.pid" "$PID_DIR/frontend.pid"; do
+        if [ -f "$pid_file" ]; then
+            kill -TERM "$(cat "$pid_file")" 2>/dev/null || true
+            rm -f "$pid_file"
+        fi
+    done
+    fuser -k "${BACKEND_PORT}/tcp" "${FRONTEND_PORT}/tcp" >/dev/null 2>&1 || true
+    echo " done."
+    exit 0
+}
+
+trap cleanup SIGINT SIGTERM
+
+if fuser -k "${BACKEND_PORT}/tcp" "${FRONTEND_PORT}/tcp" >/dev/null 2>&1; then
+    sleep 0.5
+fi
+
+mkdir -p "$PID_DIR"
+./.venv/bin/uvicorn backend.main:app --host "$HOST" --port "$BACKEND_PORT" >/dev/null 2>&1 &
+echo $! > "$PID_DIR/backend.pid"
+
+(cd frontend && npm run dev -- --host "$HOST" --port "$FRONTEND_PORT" >/dev/null 2>&1) &
+echo $! > "$PID_DIR/frontend.pid"
+
+cat <<EOF
+EWallet Chatbot
+  UI:  http://$HOST:$FRONTEND_PORT
+  API: http://$HOST:$BACKEND_PORT
+
+EOF
+
+read -n 1 -s -r -p "Press any key (or Ctrl+C) to stop..."
+cleanup

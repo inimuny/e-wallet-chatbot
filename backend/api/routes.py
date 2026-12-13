@@ -1,13 +1,17 @@
-import json
 import asyncio
-from typing import Optional
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Body
+import json
+import logging
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
 from sse_starlette.sse import EventSourceResponse
 
-from backend.api.schemas import QueryRequest, HealthResponse, ConsentRequest
-from backend.core.state import app_state, session_manager
+from backend.api.schemas import HealthResponse, QueryRequest
+from backend.core.state import app_state
 from backend.services.agent_orchestrator import orchestrator
 from backend.services.doc_manager import doc_manager
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api")
 
@@ -15,46 +19,33 @@ router = APIRouter(prefix="/api")
 @router.post("/query")
 async def query_endpoint(req: QueryRequest):
     """Endpoint xử lý câu hỏi qua Agent với SSE streaming."""
-    if req.consent is not None:
-        session_manager.set_consent(req.session_id, req.consent)
-    return EventSourceResponse(orchestrator.stream_query(req.query, req.session_id, req.image))
-
-
-@router.post("/consent")
-async def update_consent_endpoint(req: ConsentRequest):
-    """Cập nhật quyền truy cập thông tin cá nhân cho session."""
-    session_manager.set_consent(req.session_id, req.consent)
-    return {
-        "status": "ok",
-        "session_id": req.session_id,
-        "consent": session_manager.get_consent(req.session_id)
-    }
-
-
-@router.get("/consent/{session_id}")
-async def get_consent_endpoint(session_id: str):
-    """Lấy trạng thái quyền truy cập thông tin cá nhân hiện tại của session."""
-    return {
-        "session_id": session_id,
-        "consent": session_manager.get_consent(session_id)
-    }
+    return EventSourceResponse(
+        orchestrator.stream_query(req.query, req.session_id, req.image)
+    )
 
 
 @router.get("/init-stream")
 async def init_stream():
     """Endpoint stream tiến trình khởi tạo và nạp các thành phần AI dưới nền."""
+
     async def event_generator():
         for comp in list(app_state.loaded_components):
             yield {"event": "loaded", "data": json.dumps({"component": comp})}
 
         if app_state.is_ready:
-            yield {"event": "complete", "data": json.dumps({"text": "Hệ thống đã sẵn sàng!"})}
+            yield {
+                "event": "complete",
+                "data": json.dumps({"text": "Hệ thống đã sẵn sàng!"}),
+            }
             return
 
         if app_state.current_loading_step:
-            yield {"event": "loading", "data": json.dumps({"text": app_state.current_loading_step})}
+            yield {
+                "event": "loading",
+                "data": json.dumps({"text": app_state.current_loading_step}),
+            }
 
-        queue = asyncio.Queue()
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         app_state.init_listeners.append(queue)
         try:
             while True:
@@ -76,13 +67,14 @@ async def health_check():
         "status": "ready" if app_state.is_ready else "loading",
         "is_ready": app_state.is_ready,
         "current_step": app_state.current_loading_step,
-        "loaded_components": app_state.loaded_components
+        "loaded_components": app_state.loaded_components,
     }
 
 
 # ==========================================
 # DOCUMENT MANAGEMENT ENDPOINTS
 # ==========================================
+
 
 @router.get("/docs")
 async def list_documents_endpoint():
@@ -91,7 +83,8 @@ async def list_documents_endpoint():
         docs = await asyncio.to_thread(doc_manager.list_documents)
         return {"documents": docs, "total": len(docs)}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Lỗi liệt kê tài liệu")
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @router.post("/docs/sync")
@@ -100,26 +93,34 @@ async def sync_documents_endpoint():
     try:
         res = await doc_manager.sync_all_documents()
         if res.get("status") == "error":
-            raise HTTPException(status_code=503, detail=res.get("reason", "Lỗi đồng bộ tài liệu"))
+            raise HTTPException(
+                status_code=503, detail=res.get("reason", "Lỗi đồng bộ tài liệu")
+            )
         return res
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Lỗi đồng bộ tài liệu")
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @router.post("/docs/upload")
 async def upload_document_endpoint(
-    file: UploadFile = File(...),
-    category: Optional[str] = Form(None)
+    file: Annotated[UploadFile, File()],
+    category: Annotated[str | None, Form()] = None,
 ):
     """Tải lên file tài liệu mới vào subfolder tương ứng và tự động index."""
+    if not file.filename or not file.filename.strip():
+        raise HTTPException(status_code=400, detail="Tên file tải lên không hợp lệ")
     try:
         content_bytes = await file.read()
-        res = await doc_manager.upload_file(file.filename, content_bytes, category=category)
+        res = await doc_manager.upload_file(
+            file.filename, content_bytes, category=category
+        )
         return res
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Lỗi tải lên tài liệu %s", file.filename)
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @router.get("/docs/{file_path:path}")
@@ -128,22 +129,26 @@ async def get_document_endpoint(file_path: str):
     try:
         data = await asyncio.to_thread(doc_manager.get_document_content, file_path)
         return data
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Không tìm thấy tài liệu")
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tài liệu") from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Lỗi đọc tài liệu %s", file_path)
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @router.put("/docs/{file_path:path}")
-async def update_document_endpoint(file_path: str, payload: dict = Body(...)):
+async def update_document_endpoint(
+    file_path: str, payload: Annotated[dict[str, Any], Body()]
+):
     """Chỉnh sửa nội dung file (text Markdown hoặc bảng rows Excel) và tự động index lại."""
     try:
         res = await doc_manager.save_document_content(file_path, payload)
         return res
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Không tìm thấy tài liệu")
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tài liệu") from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Lỗi cập nhật tài liệu %s", file_path)
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @router.delete("/docs/{file_path:path}")
@@ -152,10 +157,11 @@ async def delete_document_endpoint(file_path: str):
     try:
         res = await doc_manager.delete_document(file_path)
         return res
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Không tìm thấy tài liệu")
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tài liệu") from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Lỗi xóa tài liệu %s", file_path)
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @router.post("/docs/{file_path:path}/reindex")
@@ -164,11 +170,14 @@ async def reindex_single_document_endpoint(file_path: str):
     try:
         res = await doc_manager.index_single_document(file_path)
         if res.get("status") == "error":
-            raise HTTPException(status_code=400, detail=res.get("reason", "Lỗi index tài liệu"))
+            raise HTTPException(
+                status_code=400, detail=res.get("reason", "Lỗi index tài liệu")
+            )
         return res
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Không tìm thấy tài liệu")
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tài liệu") from e
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Lỗi reindex tài liệu %s", file_path)
+        raise HTTPException(status_code=500, detail=str(e)) from e

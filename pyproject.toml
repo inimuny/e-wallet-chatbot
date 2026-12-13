@@ -1,0 +1,34 @@
+[project]
+name = "ewallet-chatbot"
+version = "0.1.0"
+description = "Asynchronous two-stage agentic AI assistant for E-Wallet customer support, in-app navigation, transaction inquiry, and telecom package consultation."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "sse-starlette",
+    "pydantic",
+    "qdrant-client",
+    "langchain-huggingface",
+    "fastembed",
+    "langchain-core",
+    "langchain-classic",
+    "langchain-text-splitters",
+    "langchain-deepseek",
+    "langchain",
+    "python-dotenv",
+    "pandas",
+    "openpyxl",
+    "python-multipart",
+    "typesafe-sdk",
+]
+
+[tool.uv]
+package = false
+
+[tool.basedpyright]
+typeCheckingMode = "standard"
+venvPath = "."
+venv = ".venv"
+exclude = ["**/node_modules", "**/__pycache__", "**/.venv"]

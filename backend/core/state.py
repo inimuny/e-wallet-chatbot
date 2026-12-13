@@ -1,90 +1,88 @@
-import time
-import json
 import asyncio
+import contextlib
+import json
 import logging
+import time
 from collections import OrderedDict
-from typing import Optional, List, Dict, Any, Tuple
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Any
+
 from fastapi import FastAPI
-from qdrant_client import QdrantClient
 from fastembed import SparseTextEmbedding
 from langchain_classic.storage import LocalFileStore
 from langchain_classic.storage.encoder_backed import EncoderBackedStore
 from langchain_core.documents import Document
+from langchain_deepseek import ChatDeepSeek
+from langchain_huggingface import HuggingFaceEndpointEmbeddings
+from qdrant_client import QdrantClient
+
 from backend.core.config import (
-    QDRANT_PATH, STORE_PATH,
-    EMBEDDING_MODEL, SPARSE_MODEL, RERANKER_MODEL,
-    HF_LLM_MODEL, HF_VLM_MODEL
+    EMBEDDING_MODEL,
+    HF_LLM_MODEL,
+    HF_VLM_MODEL,
+    QDRANT_PATH,
+    RERANKER_MODEL,
+    SPARSE_MODEL,
+    STORE_PATH,
 )
-from backend.services.retrieval import get_dense_embedding_model, get_reranker
 from backend.services.llm import get_llm_model, get_vlm_model
+from backend.services.retrieval import get_dense_embedding_model, get_reranker
 from backend.tools.schemas import ConversationTurn, TelecomPackage
 
 logger = logging.getLogger(__name__)
 
 
+@dataclass
 class AppState:
-    dense_model = None
-    sparse_model = None
-    qdrant_client = None
-    store = None
-    llm = None
-    vlm = None
-    load_task: Optional[asyncio.Task] = None
+    dense_model: HuggingFaceEndpointEmbeddings | None = None
+    sparse_model: SparseTextEmbedding | None = None
+    qdrant_client: QdrantClient | None = None
+    store: EncoderBackedStore[str, Document] | None = None
+    llm: ChatDeepSeek | None = None
+    vlm: ChatDeepSeek | None = None
+    load_task: asyncio.Task[None] | None = None
 
     # Init progress tracking
     is_ready: bool = False
     current_loading_step: str = "Starting server..."
-    loaded_components: List[str] = []
-    init_listeners: List[asyncio.Queue] = []
+    loaded_components: list[str] = field(default_factory=list)
+    init_listeners: list[asyncio.Queue[dict[str, Any]]] = field(default_factory=list)
 
     # Cached static data
-    telecom_packages: List[TelecomPackage] = []
-    nav_map: dict = {}
+    telecom_packages: list[TelecomPackage] = field(default_factory=list)
+    nav_map: dict[str, Any] = field(default_factory=dict)
 
 
 app_state = AppState()
 
 
+def _broadcast_init_event(event: str, payload: dict[str, str]) -> None:
+    msg = {"event": event, "data": json.dumps(payload)}
+    for q in list(app_state.init_listeners):
+        with contextlib.suppress(asyncio.QueueFull):
+            q.put_nowait(msg)
+
+
 def notify_init_step(step_name: str):
     app_state.current_loading_step = step_name
-    msg = {"event": "loading", "data": json.dumps({"text": step_name})}
-    for q in list(app_state.init_listeners):
-        try:
-            q.put_nowait(msg)
-        except Exception:
-            pass
+    _broadcast_init_event("loading", {"text": step_name})
 
 
 def notify_component_loaded(comp_name: str):
     if comp_name not in app_state.loaded_components:
         app_state.loaded_components.append(comp_name)
-    msg = {"event": "loaded", "data": json.dumps({"component": comp_name})}
-    for q in list(app_state.init_listeners):
-        try:
-            q.put_nowait(msg)
-        except Exception:
-            pass
+    _broadcast_init_event("loaded", {"component": comp_name})
 
 
 def notify_init_complete():
     app_state.is_ready = True
     app_state.current_loading_step = ""
-    msg = {"event": "complete", "data": json.dumps({"text": "System ready."})}
-    for q in list(app_state.init_listeners):
-        try:
-            q.put_nowait(msg)
-        except Exception:
-            pass
+    _broadcast_init_event("complete", {"text": "System ready."})
 
 
 def notify_init_error(err_msg: str):
-    msg = {"event": "error", "data": json.dumps({"text": f"Error: {err_msg}"})}
-    for q in list(app_state.init_listeners):
-        try:
-            q.put_nowait(msg)
-        except Exception:
-            pass
+    _broadcast_init_event("error", {"text": f"Error: {err_msg}"})
 
 
 class SessionManager:
@@ -93,9 +91,8 @@ class SessionManager:
     def __init__(self, max_sessions: int = 500, max_turns_per_session: int = 50):
         self.max_sessions = max_sessions
         self.max_turns_per_session = max_turns_per_session
-        self.conversations: OrderedDict[str, List[ConversationTurn]] = OrderedDict()
-        self.relevance_matrices: Dict[str, Dict[Tuple[int, int], float]] = {}
-        self.consents: Dict[str, bool] = {}
+        self.conversations: OrderedDict[str, list[ConversationTurn]] = OrderedDict()
+        self.relevance_matrices: dict[str, dict[tuple[int, int], float]] = {}
 
     def ensure_session(self, session_id: str):
         if session_id in self.conversations:
@@ -106,25 +103,17 @@ class SessionManager:
         if len(self.conversations) >= self.max_sessions:
             oldest_id, _ = self.conversations.popitem(last=False)
             self.relevance_matrices.pop(oldest_id, None)
-            self.consents.pop(oldest_id, None)
 
         self.conversations[session_id] = []
         self.relevance_matrices[session_id] = {}
-        self.consents[session_id] = False
 
-    def get_consent(self, session_id: str) -> bool:
-        self.ensure_session(session_id)
-        return self.consents.get(session_id, False)
-
-    def set_consent(self, session_id: str, consent: bool):
-        self.ensure_session(session_id)
-        self.consents[session_id] = bool(consent)
-
-    def get_recent_turns(self, session_id: str, limit: int = 10) -> List[ConversationTurn]:
+    def get_recent_turns(
+        self, session_id: str, limit: int = 10
+    ) -> list[ConversationTurn]:
         self.ensure_session(session_id)
         return list(self.conversations[session_id][-limit:])
 
-    def get_relevance_matrix(self, session_id: str) -> Dict[Tuple[int, int], float]:
+    def get_relevance_matrix(self, session_id: str) -> dict[tuple[int, int], float]:
         self.ensure_session(session_id)
         return dict(self.relevance_matrices[session_id])
 
@@ -133,7 +122,7 @@ class SessionManager:
         session_id: str,
         user_query: str,
         agent_output: str,
-        scored_messages: List[Dict[str, Any]]
+        scored_messages: list[dict[str, Any]],
     ):
         self.ensure_session(session_id)
         past_turns = self.conversations[session_id]
@@ -154,15 +143,15 @@ class SessionManager:
         for sk in stale_keys:
             r_matrix.pop(sk, None)
 
-        past_turns.append(ConversationTurn(
-            id=new_turn_id,
-            user_query=user_query,
-            agent_output=agent_output
-        ))
+        past_turns.append(
+            ConversationTurn(
+                id=new_turn_id, user_query=user_query, agent_output=agent_output
+            )
+        )
 
         # Giữ số lượt hội thoại không vượt quá max_turns_per_session
         if len(past_turns) > self.max_turns_per_session:
-            self.conversations[session_id] = past_turns[-self.max_turns_per_session:]
+            self.conversations[session_id] = past_turns[-self.max_turns_per_session :]
 
 
 session_manager = SessionManager()
@@ -177,8 +166,7 @@ async def load_models_background():
 
         notify_init_step(f"Loading Sparse Embedding ({SPARSE_MODEL})...")
         app_state.sparse_model = await asyncio.to_thread(
-            SparseTextEmbedding,
-            model_name=SPARSE_MODEL
+            SparseTextEmbedding, model_name=SPARSE_MODEL
         )
         notify_component_loaded(f"Sparse Embedding: {SPARSE_MODEL}")
 
@@ -201,10 +189,9 @@ async def load_models_background():
         notify_init_complete()
         logger.info("All models loaded successfully!")
     except Exception as e:
-        import traceback
-        logger.error("CRITICAL ERROR: Failed to load models: %s\n%s", e, traceback.format_exc())
+        logger.exception("CRITICAL ERROR: Failed to load models")
         notify_init_error(str(e))
-        raise e
+        raise
 
 
 @asynccontextmanager
@@ -215,32 +202,41 @@ async def lifespan(app: FastAPI):
         try:
             app_state.qdrant_client = QdrantClient(path=QDRANT_PATH)
             break
-        except Exception as e:
-            if "already accessed by another instance" in str(e) or "Permission denied" in str(e):
+        except (RuntimeError, OSError) as e:
+            if attempt < 9 and (
+                "already accessed by another instance" in str(e)
+                or "Permission denied" in str(e)
+            ):
                 await asyncio.sleep(1)
             else:
-                raise e
+                raise
 
     fs = LocalFileStore(STORE_PATH)
-    app_state.store = EncoderBackedStore(
+    app_state.store = EncoderBackedStore[str, Document](
         store=fs,
-        key_encoder=lambda x: x,
+        key_encoder=str,
         value_serializer=lambda doc: json.dumps(doc.model_dump()).encode("utf-8"),
-        value_deserializer=lambda bytes_data: Document(**json.loads(bytes_data.decode("utf-8")))
+        value_deserializer=lambda bytes_data: Document(
+            **json.loads(bytes_data.decode("utf-8"))
+        ),
     )
     notify_component_loaded("Knowledge Base: Qdrant")
 
     # Cache dữ liệu tĩnh vào app_state
     try:
-        from backend.tools.telecom_packages import load_package_data
         from backend.tools.app_navigation import load_navigation_map
+        from backend.tools.telecom_packages import load_package_data
+
         app_state.telecom_packages = load_package_data()
         app_state.nav_map = load_navigation_map()
-    except Exception as e:
+    except (OSError, ValueError, TypeError) as e:
         logger.warning("Failed to pre-cache telecom/nav data: %s", e)
 
     app_state.load_task = asyncio.create_task(load_models_background())
-    logger.info("Hệ thống khởi động HTTP server hoàn tất trong %.2fs. Đang nạp mô hình AI dưới nền...", time.time() - t0_start)
+    logger.info(
+        "Hệ thống khởi động HTTP server hoàn tất trong %.2fs. Đang nạp mô hình AI dưới nền...",
+        time.time() - t0_start,
+    )
 
     yield
 
