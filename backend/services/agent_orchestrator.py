@@ -312,15 +312,16 @@ class AgentOrchestrator:
 
             metrics.stop()
             stats_msg = metrics.get_stats_message()
-            yield {"event": "stats", "data": json.dumps({"text": stats_msg})}
 
-            # Lưu lượt hội thoại và cập nhật ma trận r_ij (hoàn toàn không lưu tool_output)
+            # Lưu lượt hội thoại và cập nhật ma trận r_ij trước khi phát sự kiện stats cuối cùng
             session_manager.save_turn(
                 session_id=session_id,
                 user_query=query,
                 agent_output=full_answer,
                 scored_messages=eval_result.scored_messages,
             )
+
+            yield {"event": "stats", "data": json.dumps({"text": stats_msg})}
 
         except Exception as e:
             logger.exception("Unhandled error in stream_query for session %s", session_id)

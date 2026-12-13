@@ -18,13 +18,16 @@ class HistoryScorer:
         self.relevance_question = Noul(
             instructions=(
                 "Đánh giá mức độ liên quan (relevance score từ 0.0 đến 1.0) giữa tin nhắn lịch sử và câu hỏi hiện tại của người dùng. "
-                "ĐẶC BIỆT LƯU Ý: Nếu câu hỏi hiện tại có ý đề cập, ám chỉ hoặc quy chiếu tới thông tin trước đó "
-                "(như nhưng không giới hạn ở: 'phần trên', 'thứ 2', 'trước đó', 'vừa rồi', 'ở trên', 'cái này', 'gói đó', 'các gói vừa nêu'...), "
-                "hãy ĐẶC BIỆT ƯU TIÊN và cho điểm cao đối với các tin nhắn có vị trí gần câu hỏi hiện tại nhất (ví dụ: 1 hoặc 2 tin nhắn trước)."
+                "ĐẶC BIỆT LƯU Ý: Nếu câu hỏi hiện tại là câu hỏi tiếp nối, hỏi thêm chi tiết, lược bỏ chủ ngữ/đối tượng "
+                "(ví dụ: 'có mất phí không?', 'có chiết khấu không?', 'chi tiết hơn', 'hạn mức thế nào?', 'any discount?', 'tell me more') "
+                "hoặc có từ quy chiếu tới thông tin trước đó "
+                "(như nhưng không giới hạn ở: 'phần trên', 'thứ 2', 'trước đó', 'vừa rồi', 'ở trên', 'cái này', 'gói đó', 'các gói vừa nêu', 'that plan', 'it'...), "
+                "hãy ĐẶC BIỆT ƯU TIÊN và cho điểm cao đối với tin nhắn lịch sử cung cấp chủ ngữ/đối tượng/ngữ cảnh gần nhất (ví dụ: 1 hoặc 2 tin nhắn trước). "
+                "Ngược lại, nếu câu hỏi hiện tại mở ra một chủ đề hoàn toàn khác hoặc tin nhắn lịch sử chỉ là lời chào xã giao không liên quan, hãy cho điểm thấp."
             ),
             criteria=NoulCriteria(
-                true="Tin nhắn lịch sử có nội dung liên quan trực tiếp, cung cấp dữ liệu giải đáp hoặc là đối tượng ngữ cảnh mà câu hỏi hiện tại đang quy chiếu tới.",
-                false="Tin nhắn lịch sử không liên quan đến câu hỏi hiện tại hoặc thuộc về một chủ đề/ngữ cảnh hoàn toàn khác.",
+                true="Tin nhắn lịch sử cung cấp chủ đề, đối tượng, dữ liệu giải đáp hoặc ngữ cảnh cần thiết mà câu hỏi hiện tại đang hỏi tiếp, lược bỏ chủ ngữ hoặc quy chiếu tới.",
+                false="Tin nhắn lịch sử không liên quan đến câu hỏi hiện tại, chỉ là chào hỏi xã giao, hoặc thuộc về một chủ đề/ngữ cảnh hoàn toàn khác.",
             ),
         )
 
@@ -94,16 +97,16 @@ class HistoryScorer:
         with ThreadPoolExecutor(max_workers=min(self.max_workers, m)) as pool:
             score_results = list(pool.map(_worker, indexed_items))
 
-        # 2. Tính toán cập nhật u_i theo công thức Harmonic Bridge
-        # u_i = a * d_i + (1 - a) * average_by_j(d_bridge_ij)
-        # với d_bridge_ij = 2 * d_i * r_ij / (d_i + r_ij)
+        # 2. Tính toán cập nhật u_i theo công thức Harmonic Bridge hiệu chỉnh
+        # d_bridge_ij = 2 * d_j * r_ij / (d_j + r_ij)
+        # u_i = max(d_i, a * d_i + (1 - a) * max_j(d_bridge_ij))
         scored_messages = []
         for turn, diff, d_i in score_results:
             turn_id = turn.id
             r_ij_list = []
             bridge_list = []
 
-            for other_turn, other_diff, _ in score_results:
+            for other_turn, other_diff, other_d_j in score_results:
                 other_id = other_turn.id
                 if other_id == turn_id:
                     continue
@@ -112,18 +115,16 @@ class HistoryScorer:
                 )
                 r_ij_list.append((other_id, other_diff, round(r_val, 4)))
 
-                denom = d_i + r_val
-                if denom > 0:
-                    d_bridge = 2.0 * d_i * r_val / denom
-                else:
-                    d_bridge = 0.0
+                denom = other_d_j + r_val
+                d_bridge = (2.0 * other_d_j * r_val / denom) if denom > 0 else 0.0
                 bridge_list.append(d_bridge)
 
             if bridge_list:
-                avg_bridge = sum(bridge_list) / len(bridge_list)
-                u_i = a * d_i + (1.0 - a) * avg_bridge
+                max_bridge = max(bridge_list)
+                blended = a * d_i + (1.0 - a) * max_bridge
+                u_i = max(d_i, blended)
             else:
-                avg_bridge = d_i
+                max_bridge = 0.0
                 u_i = d_i
 
             u_i = round(u_i, 4)
@@ -134,7 +135,7 @@ class HistoryScorer:
                     "diff": diff,
                     "d_i": d_i,
                     "r_ij_list": r_ij_list,
-                    "avg_bridge": round(avg_bridge, 4),
+                    "max_bridge": round(max_bridge, 4),
                     "u_i": u_i,
                     "passed": u_i >= threshold,
                 }
