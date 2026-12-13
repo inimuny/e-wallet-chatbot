@@ -1,10 +1,11 @@
 # ==============================================================================
-# Project Functional Directories (generated / runtime / scratch)
+# Project Functional Directories (generated / runtime / scratch / local docs)
 # ==============================================================================
 data/
 runtime/
 logs/
 tmp/
+docs/
 
 # ==============================================================================
 # Environment & Secrets
