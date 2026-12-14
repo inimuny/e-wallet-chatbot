@@ -23,22 +23,19 @@ from backend.core.config import (
     SPARSE_MODEL,
     STATE_FILE,
     STORE_PATH,
-    TELECOM_EXCEL_FILE,
+    TELECOM_DIR,
     TELECOM_PACKAGES_FILE,
 )
-from backend.services.doc_manager import (
+from backend.services.documents import (
     convert_telecom_excel_to_json,
     delete_file_from_index,
     determine_category,
     get_file_hash,
+    index_file,
     init_splitters,
     is_indexable_doc,
     load_state,
     save_state,
-)
-from backend.services.doc_manager import index_single_excel_file as doc_index_excel
-from backend.services.doc_manager import (
-    index_single_markdown_file as doc_index_markdown,
 )
 from backend.services.retrieval import get_dense_embedding_model
 
@@ -111,7 +108,7 @@ def run_reset():
 
     store = init_store()
     dense_model, sparse_model = init_embeddings()
-    markdown_splitter, parent_splitter, child_splitter = init_splitters()
+    splitters = init_splitters()
 
     # 2. Quét file tài liệu hợp lệ trên tất cả các subfolder (knowledge, faq, navigation)
     file_map = scan_indexable_files()
@@ -122,22 +119,9 @@ def run_reset():
     for idx, rel_key in enumerate(rel_keys, 1):
         filepath = file_map[rel_key]
         print(f"[{idx}/{len(rel_keys)}] Đang xử lý {rel_key}...")
-        if rel_key.lower().endswith((".xlsx", ".xls")):
-            doc_ids, point_ids = doc_index_excel(
-                filepath, rel_key, client, store, dense_model, sparse_model
-            )
-        else:
-            doc_ids, point_ids = doc_index_markdown(
-                filepath,
-                rel_key,
-                client,
-                store,
-                dense_model,
-                sparse_model,
-                markdown_splitter,
-                parent_splitter,
-                child_splitter,
-            )
+        doc_ids, point_ids = index_file(
+            filepath, rel_key, client, store, dense_model, sparse_model, splitters
+        )
         new_state[rel_key] = {
             "hash": get_file_hash(filepath),
             "doc_ids": doc_ids,
@@ -209,29 +193,16 @@ def run_update():
     # 2. Xử lý các file được chỉnh sửa hoặc thêm mới
     if added_files or modified_files:
         dense_model, sparse_model = init_embeddings()
-        markdown_splitter, parent_splitter, child_splitter = init_splitters()
+        splitters = init_splitters()
 
         # Chỉnh sửa
         for rel_path in modified_files:
             print(f"-> Đang cập nhật lại file: {rel_path}...")
             delete_file_from_index(rel_path, state[rel_path], client, store)
             filepath = file_map[rel_path]
-            if rel_path.lower().endswith((".xlsx", ".xls")):
-                doc_ids, point_ids = doc_index_excel(
-                    filepath, rel_path, client, store, dense_model, sparse_model
-                )
-            else:
-                doc_ids, point_ids = doc_index_markdown(
-                    filepath,
-                    rel_path,
-                    client,
-                    store,
-                    dense_model,
-                    sparse_model,
-                    markdown_splitter,
-                    parent_splitter,
-                    child_splitter,
-                )
+            doc_ids, point_ids = index_file(
+                filepath, rel_path, client, store, dense_model, sparse_model, splitters
+            )
             state[rel_path] = {
                 "hash": current_files[rel_path],
                 "doc_ids": doc_ids,
@@ -244,22 +215,9 @@ def run_update():
         for rel_path in added_files:
             print(f"-> Đang index file mới: {rel_path}...")
             filepath = file_map[rel_path]
-            if rel_path.lower().endswith((".xlsx", ".xls")):
-                doc_ids, point_ids = doc_index_excel(
-                    filepath, rel_path, client, store, dense_model, sparse_model
-                )
-            else:
-                doc_ids, point_ids = doc_index_markdown(
-                    filepath,
-                    rel_path,
-                    client,
-                    store,
-                    dense_model,
-                    sparse_model,
-                    markdown_splitter,
-                    parent_splitter,
-                    child_splitter,
-                )
+            doc_ids, point_ids = index_file(
+                filepath, rel_path, client, store, dense_model, sparse_model, splitters
+            )
             state[rel_path] = {
                 "hash": current_files[rel_path],
                 "doc_ids": doc_ids,
@@ -278,22 +236,18 @@ def run_update():
 
 
 def excel_to_json(excel_path: str | None = None, json_path: str | None = None):
-    """Chế độ 3: Chuyển đổi nội dung Excel sang file JSON."""
-    excel_path = excel_path or TELECOM_EXCEL_FILE
+    """Chế độ 3: Chuyển đổi nội dung Excel gói cước sang file JSON."""
     json_path = json_path or TELECOM_PACKAGES_FILE
+    source_desc = excel_path or f"{TELECOM_DIR}/*.xlsx"
 
     print("=" * 60)
-    print(f"[CHẾ ĐỘ CONVERT] Chuyển đổi từ '{excel_path}' sang '{json_path}'")
+    print(f"[CHẾ ĐỘ CONVERT] Chuyển đổi từ '{source_desc}' sang '{json_path}'")
     print("=" * 60)
-
-    if not os.path.exists(excel_path):
-        print(f"Lỗi: Không tìm thấy file Excel tại '{excel_path}'")
-        return
 
     try:
         count = convert_telecom_excel_to_json(excel_path, json_path)
         print(
-            f"Đã chuyển đổi thành công {count} gói cước từ '{excel_path}' sang '{json_path}'."
+            f"Đã chuyển đổi thành công {count} gói cước từ '{source_desc}' sang '{json_path}'."
         )
         print("=" * 60)
     except (
@@ -333,7 +287,7 @@ def main():
         "--excel",
         type=str,
         default=None,
-        help=f"Đường dẫn file Excel đầu vào (dùng cho chế độ convert, mặc định: {TELECOM_EXCEL_FILE})",
+        help=f"Đường dẫn file Excel đầu vào (dùng cho chế độ convert, mặc định quét toàn bộ Excel trong: {TELECOM_DIR})",
     )
     parser.add_argument(
         "--json",

@@ -6,8 +6,6 @@ from typing import Any
 from qdrant_client import models
 
 from backend.core.config import (
-    APP_GUIDE_FILE,
-    APP_GUIDE_REL_PATHS,
     COLLECTION_NAME,
     NAVIGATION_MAP_FILE,
 )
@@ -46,11 +44,12 @@ def execute_guide_app_task(
     if nav_map is None:
         nav_map = load_navigation_map()
 
-    # 2. Truy vấn chunk hướng dẫn tác vụ từ database với filter theo file navigation
-    file_filter = models.Filter(
+    # 2. Truy vấn chunk hướng dẫn tác vụ từ database với filter theo category navigation
+    nav_filter = models.Filter(
         must=[
             models.FieldCondition(
-                key="metadata.file_path", match=models.MatchAny(any=APP_GUIDE_REL_PATHS)
+                key="metadata.category",
+                match=models.MatchValue(value="navigation"),
             )
         ]
     )
@@ -62,7 +61,7 @@ def execute_guide_app_task(
             client=client,
             store=store,
             collection_name=COLLECTION_NAME,
-            filter=file_filter,
+            filter=nav_filter,
         )
         if dense_model and sparse_model and client and store
         else []
@@ -79,7 +78,7 @@ def execute_guide_app_task(
         )
 
         res_text = f"""=== DỮ LIỆU ĐIỀU HƯỚNG VÀ HƯỚNG DẪN TÁC VỤ ỨNG DỤNG ===
-- Nguồn trích xuất: {best.source or os.path.basename(APP_GUIDE_FILE)} (Score: {best.score:.4f})
+- Nguồn trích xuất: {best.source or "navigation"} (Score: {best.score:.4f})
 - Màn hình người dùng đang đứng (nếu có): {current_screen or "Chưa xác định (mặc định xuất phát từ Trang chủ/HOME nếu câu hỏi không nêu rõ)"}
 - Màn hình đích thực hiện tác vụ (từ metadata): {required_screen_id or "Tự xác định từ tài liệu hướng dẫn"}
 

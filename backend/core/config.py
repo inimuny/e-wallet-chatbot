@@ -27,13 +27,9 @@ STATE_FILE = os.path.join(DATA_DIR, "file_state.json")
 # Load environment variables (.env & Windows Registry)
 import backend.core.env  # noqa: F401
 
-# Specific domain knowledge files
-TELECOM_PACKAGES_FILE = os.path.join(TELECOM_DIR, "goi_cuoc.json")
-TELECOM_EXCEL_FILE = os.path.join(TELECOM_DIR, "goi_cuoc.xlsx")
+# Specific domain knowledge & derived cache files
+TELECOM_PACKAGES_FILE = os.path.join(DATA_DIR, "goi_cuoc.json")
 NAVIGATION_MAP_FILE = os.path.join(NAVIGATION_DIR, "navigation_map.json")
-APP_GUIDE_FILE = os.path.join(NAVIGATION_DIR, "cach_dung_app.md")
-APP_GUIDE_REL_PATHS = ["navigation/cach_dung_app.md", "navigation\\cach_dung_app.md"]
-FAQ_EXCEL_FILE = os.path.join(FAQ_DIR, "qa.xlsx")
 
 # Model identifiers & endpoints
 HF_LLM_MODEL = "inclusionAI/Ling-3.0-flash:fastest"

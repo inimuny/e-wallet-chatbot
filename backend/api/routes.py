@@ -9,7 +9,7 @@ from sse_starlette.sse import EventSourceResponse
 from backend.api.schemas import HealthResponse, QueryRequest
 from backend.core.state import app_state
 from backend.services.agent_orchestrator import orchestrator
-from backend.services.doc_manager import doc_manager
+from backend.services.documents import doc_manager
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +118,8 @@ async def upload_document_endpoint(
             file.filename, content_bytes, category=category
         )
         return res
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         logger.exception("Lỗi tải lên tài liệu %s", file.filename)
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -146,6 +148,8 @@ async def update_document_endpoint(
         return res
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail="Không tìm thấy tài liệu") from e
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         logger.exception("Lỗi cập nhật tài liệu %s", file_path)
         raise HTTPException(status_code=500, detail=str(e)) from e

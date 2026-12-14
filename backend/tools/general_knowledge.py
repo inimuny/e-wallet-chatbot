@@ -1,6 +1,10 @@
+from qdrant_client import models
+
 from backend.core.config import COLLECTION_NAME
 from backend.services.retrieval import search_and_rerank
 from backend.tools.schemas import KnowledgeChunk, ToolResultItem
+
+GENERAL_KNOWLEDGE_CATEGORIES = ["knowledge", "faq"]
 
 
 def format_chunks_summary_for_thinking(chunks: list[KnowledgeChunk]) -> str:
@@ -33,6 +37,14 @@ def execute_search_general_knowledge(
     Thực hiện truy vấn Hybrid Search và Rerank tài liệu kiến thức ví điện tử,
     giới hạn tổng số ký tự an toàn (mặc định 60.000 ký tự) và đóng gói ToolResultItem.
     """
+    category_filter = models.Filter(
+        must=[
+            models.FieldCondition(
+                key="metadata.category",
+                match=models.MatchAny(any=GENERAL_KNOWLEDGE_CATEGORIES),
+            )
+        ]
+    )
     results = search_and_rerank(
         query=query,
         dense_model=dense_model,
@@ -40,6 +52,7 @@ def execute_search_general_knowledge(
         client=client,
         store=store,
         collection_name=collection_name,
+        filter=category_filter,
     )
 
     chunks: list[KnowledgeChunk] = []

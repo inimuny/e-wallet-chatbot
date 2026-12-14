@@ -82,15 +82,11 @@ cd frontend && npm install && cd ..
 # 2. Configure environment
 cp .env.example .env   # Add HF_API_KEY and TYPESAFE_API_KEY
 
-# 3. Prepare knowledge directories and add your documents
-mkdir -p docs/{knowledge,faq,telecom,navigation}
-# knowledge/*.md | faq/qa.xlsx | telecom/goi_cuoc.xlsx | navigation/{cach_dung_app.md,navigation_map.json}
-
-# 4. Initialize vector index (first run)
+# 3. Initialize vector index (first run)
 ./.venv/bin/python index_docs.py --convert
 ./.venv/bin/python index_docs.py --reset
 
-# 5. Run (Linux / macOS)
+# 4. Run (Linux / macOS)
 ./chatbot
 ```
 

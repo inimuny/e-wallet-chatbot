@@ -9,9 +9,18 @@ logger = logging.getLogger(__name__)
 
 
 def load_package_data() -> list[TelecomPackage]:
-    """Tải và parse dữ liệu các gói cước từ file cấu hình TELECOM_PACKAGES_FILE."""
+    """Tải và parse dữ liệu các gói cước từ TELECOM_PACKAGES_FILE (tự sinh từ Excel nếu chưa có)."""
     package_data: list[TelecomPackage] = []
     try:
+        if not os.path.exists(TELECOM_PACKAGES_FILE):
+            from backend.services.documents.excel import (
+                convert_telecom_excel_to_json,
+                list_telecom_excel_files,
+            )
+
+            if list_telecom_excel_files():
+                convert_telecom_excel_to_json(None, TELECOM_PACKAGES_FILE)
+
         if os.path.exists(TELECOM_PACKAGES_FILE):
             with open(TELECOM_PACKAGES_FILE, "r", encoding="utf-8") as f:
                 raw_data = json.load(f)
